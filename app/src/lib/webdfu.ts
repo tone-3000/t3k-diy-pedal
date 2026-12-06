@@ -2,8 +2,8 @@
 // Implements enough of the DFU 1.1 + ST DfuSe extensions (AN3156) to erase
 // and write the Daisy Seed's QSPI flash over USB.
 
-const DFU_VID = 0x0483;
-const DFU_PID = 0xdf11;
+export const DFU_VID = 0x0483; // STMicroelectronics
+export const DFU_PID = 0xdf11;
 
 // DFU requests
 const DFU_DNLOAD = 1;
@@ -54,7 +54,21 @@ export class DfuDevice {
     const device = await navigator.usb.requestDevice({
       filters: [{ vendorId: DFU_VID, productId: DFU_PID }],
     });
+    return DfuDevice.open(device);
+  }
+
+  /** Prepare an already-permitted DFU device for programming. */
+  static async open(device: USBDevice): Promise<DfuDevice> {
     await device.open();
+    try {
+      return await DfuDevice.prepare(device);
+    } catch (err) {
+      await device.close().catch(() => undefined);
+      throw err;
+    }
+  }
+
+  private static async prepare(device: USBDevice): Promise<DfuDevice> {
     if (device.configuration === null) await device.selectConfiguration(1);
 
     // Find the DFU interface (class 0xFE, subclass 1)

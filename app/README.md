@@ -96,15 +96,20 @@ this workflow, and the app offers the new version a few minutes later.
 button carries its version) over the same WebUSB DfuSe driver. Presets live in their
 own flash region and are kept.
 
-1. **DFU mode.** A new Daisy Seed: hold BOOT, tap RESET, release BOOT. A pedal already
-   running the firmware: **Send DFU trigger**, as for presets.
-2. **Connect and install:** pick the device in the browser prompt. What gets written
+1. **Connect pedal.** Pick the Seed in the browser prompt, whatever it is running
+   (`Daisy Seed`, `Daisy Bootloader` or `DFU in FS Mode`). The dialog then follows it
+   over USB and shows the next step for the state it is in:
+   - running the pedal firmware: **Restart in update mode** sends the DFU trigger;
+   - running anything else (a new Seed's factory program): hold BOOT, tap RESET,
+     release BOOT. The dialog notices the restart, and says so if BOOT was not held.
+2. **Install.** Once the Seed is in DFU mode the install starts, by itself when the
+   browser already has permission for the device. What gets written
    depends on which bootloader answers; both enumerate as `0483:df11` and are told apart
    by the memory layout they report:
    - the STM32's built-in bootloader (a new Seed, listed as `DFU in FS Mode`) exposes
      internal flash, and gets the Daisy bootloader at `0x08000000` (what
-     `make program-boot` does). The Seed restarts into it, LED breathing, and the dialog
-     asks you to connect once more;
+     `make program-boot` does). The Seed restarts into it, and the dialog
+     carries on with the firmware (or says how to get the bootloader listening);
    - the Daisy bootloader (listed as `Daisy Bootloader`) exposes QSPI, and gets the
      firmware at `0x90040000` (what `make program-dfu` does). The pedal then reboots
      into it.

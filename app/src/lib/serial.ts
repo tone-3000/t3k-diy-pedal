@@ -6,8 +6,28 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export const isWebSerialSupported = () => typeof navigator !== 'undefined' && 'serial' in navigator;
 
+// The pedal firmware's CDC port is libDaisy's 0483:5740. A Seed still running
+// its factory program is also an 0483 serial device (0483:4009, "Daisy Seed"),
+// but nothing on it answers these commands.
+export const PEDAL_PID = 0x5740;
+
+export class NotPedalFirmwareError extends Error {
+  constructor() {
+    super(
+      'This Seed is not running the pedal firmware, so it cannot take the trigger. ' +
+        'Hold BOOT, tap RESET, release BOOT (the LED stops blinking), then use Connect and install.',
+    );
+  }
+}
+
 async function openPedalPort(): Promise<SerialPort> {
-  const port = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x0483 }] });
+  // Skip the browser prompt when the pedal's port was already allowed.
+  const known = (await navigator.serial.getPorts()).filter((p) => {
+    const info = p.getInfo();
+    return info.usbVendorId === 0x0483 && info.usbProductId === PEDAL_PID;
+  });
+  const port = known.length === 1 ? known[0] : await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x0483 }] });
+  if (port.getInfo().usbProductId !== PEDAL_PID) throw new NotPedalFirmwareError();
   await port.open({ baudRate: 115200 });
   await port.setSignals({ dataTerminalReady: true }); // macOS CDC needs DTR
   await sleep(200);

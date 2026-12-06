@@ -5,7 +5,7 @@
 // libDaisy's bootloader in public/firmware/ with a firmware.json manifest, so
 // both are served from the app's own origin.
 
-import { DfuDevice } from './webdfu';
+import { DfuDevice, DFU_PID, DFU_VID } from './webdfu';
 import type { MemorySegment } from './webdfu';
 
 // The firmware is a BOOT_QSPI application: the Daisy bootloader lives in
@@ -84,10 +84,9 @@ export type InstallProgress = (target: InstallTarget, bytesWritten: number, tota
  * Write whichever image the connected bootloader calls for, then restart into it:
  *   STM32 system bootloader (a Seed that has never had the Daisy bootloader) -> the Daisy bootloader
  *   Daisy bootloader -> the firmware
- * A new Seed therefore takes two calls. Caller puts the Seed in DFU mode first.
+ * A new Seed therefore takes two passes.
  */
-export async function installNext(images: FirmwareImages, progress?: InstallProgress): Promise<InstallTarget> {
-  const dfu = await DfuDevice.request();
+export async function installWith(dfu: DfuDevice, images: FirmwareImages, progress?: InstallProgress): Promise<InstallTarget> {
   try {
     const bootloader = identifyBootloader(dfu.memorySegments);
     if (!bootloader) throw new Error('This DFU device is not a Daisy Seed bootloader.');
@@ -100,4 +99,22 @@ export async function installNext(images: FirmwareImages, progress?: InstallProg
     await dfu.close();
     throw err;
   }
+}
+
+// ─── Finding the Seed ────────────────────────────────────────────────────────
+//
+// A Seed is one of three USB devices depending on what it is running, all with
+// ST's vendor id: a DFU bootloader (0483:df11), the pedal firmware (0483:5740,
+// though any libDaisy program with USB serial uses that id), or something else
+// such as the factory program (0483:4009). Asking for the whole vendor lets the
+// user pick the Seed in any state, so the app can say what to do next.
+
+export const isDfu = (device: USBDevice) => device.vendorId === DFU_VID && device.productId === DFU_PID;
+
+/** Browser prompt listing the Seed whatever it is running. */
+export const requestSeed = () => navigator.usb.requestDevice({ filters: [{ vendorId: DFU_VID }] });
+
+/** ST devices this site was already allowed to use and that are plugged in now. */
+export async function permittedSeeds(): Promise<USBDevice[]> {
+  return (await navigator.usb.getDevices()).filter((d) => d.vendorId === DFU_VID);
 }
