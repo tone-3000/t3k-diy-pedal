@@ -31,6 +31,28 @@ interface Props {
   onClose: () => void;
 }
 
+const zadig = (
+  <a className="link" href="https://zadig.akeo.ie/" target="_blank" rel="noreferrer">
+    Zadig
+  </a>
+);
+
+// Windows has no driver Chrome can use for a Seed in update mode until WinUSB
+// is assigned to it, once per computer. Zadig only lists the device while the
+// Seed is in update mode, so the steps are shown at that point.
+const windowsDriverSteps = (
+  <div className="notice">
+    <strong>Windows, first time on this computer: install the USB driver</strong>
+    <p>
+      1. Download and open {zadig}.
+      <br />
+      2. In its list pick DFU in FS Mode (it may be named STM32 BOOTLOADER). Not listed? Options, List All Devices.
+      <br />
+      3. Set the driver to WinUSB and click Install Driver, then come back here and continue.
+    </p>
+  </div>
+);
+
 function Step({ n, title, children }: { n: number; title: string; children?: ReactNode }) {
   return (
     <div className="step">
@@ -216,11 +238,18 @@ export function FirmwareDialog({ manifest, onClose }: Props) {
                   Plug the pedal into this computer with a USB cable, then connect. In the browser prompt, pick the
                   device named Daisy Seed, Daisy Bootloader or DFU in FS Mode.
                 </p>
+                {isWindows() && (
+                  <p className="muted">
+                    On Windows, update mode needs a USB driver installed once with {zadig}. This dialog shows the steps
+                    when the Seed is ready for it.
+                  </p>
+                )}
               </>
             )}
             {phase.reason === 'restarted' && (
               <>
                 <p>The Seed restarted. If its LED is dark, it is in update mode.</p>
+                {isWindows() && windowsDriverSteps}
                 <p className="muted">Continue, then pick DFU in FS Mode or Daisy Bootloader in the browser prompt.</p>
               </>
             )}
@@ -250,7 +279,6 @@ export function FirmwareDialog({ manifest, onClose }: Props) {
                 computer, and close other tabs or apps that use the pedal.
                 {phase.reason === 'restarted' &&
                   ' If the Seed LED is blinking, it is not in update mode: hold BOOT, tap RESET, then let go of BOOT.'}
-                {isWindows() && ' On Windows the update-mode device also needs the WinUSB driver, installed with Zadig.'}
               </p>
             )}
             <button className="btn btn-primary btn-block" disabled={!usb} onClick={connect}>
@@ -326,7 +354,10 @@ export function FirmwareDialog({ manifest, onClose }: Props) {
           <div className="status">
             <p className="error-text">{phase.message}</p>
             {isWindows() && /access|claim|open/i.test(phase.message) && (
-              <p className="muted">On Windows the update-mode device needs the WinUSB driver, installed with Zadig.</p>
+              <p className="muted">
+                On Windows the Seed needs the WinUSB driver while it is in update mode: open {zadig}, pick DFU in FS Mode
+                or Daisy Bootloader, set the driver to WinUSB and click Install Driver. Then try again.
+              </p>
             )}
             <div className="status-row">
               {images && (

@@ -451,6 +451,18 @@ h1, h2, h3, p { margin: 0; }
 .status { display: flex; flex-direction: column; gap: 12px; align-items: flex-start; }
 .status-row { display: flex; align-items: center; gap: 10px; }
 .error-text { color: var(--red); font-size: 13px; }
+.link { color: inherit; text-decoration: underline; }
+.notice {
+  align-self: stretch;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+}
+.notice p { color: var(--muted); line-height: 1.6; }
 
 .spinner {
   width: 18px;
