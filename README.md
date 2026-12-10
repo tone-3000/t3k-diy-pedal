@@ -27,8 +27,8 @@ Signal chain: input → noise gate → INPUT level → [input calibration] NAM [
 → ([input calibration] NAM 2 [loudness normalize] | cab IR, unity in-band) → 3-band EQ → OUTPUT level.
 Bypass is a clean digital pass-through. See [Gain staging](#gain-staging).
 
-Inference uses the A2-Lite Cortex-M7 engine from [tone-3000/embedded](https://github.com/tone-3000/embedded)
-(a git submodule at `embedded/`, pinned to a release): dependency-free C with generated Thumb-2/FPv5 kernels for
+Inference uses the A2-Lite Cortex-M7 engine from [tone-3000/nam-a2-engine](https://github.com/tone-3000/nam-a2-engine)
+(a git submodule at `nam-a2-engine/`): dependency-free C with Thumb-2/FPv5 assembly kernels for
 the A2-Lite WaveNet architecture. The engine's output on the pedal is bit-for-bit identical to
 NeuralAmpModelerCore's at float32 rounding level (max abs error 2.4e-7, ESR −135 dB on the engine's golden test).
 
@@ -39,7 +39,7 @@ NeuralAmpModelerCore's at float32 rounding level (max abs error 2.4e-7, ESR −1
 | `t3k_pedal.cpp`, `t3k_pedal.h`, `eq3band.h`, `Makefile` | Firmware (libDaisy, `BOOT_QSPI` app) |
 | `.github/workflows/` | CI: firmware build and release binaries |
 | `libDaisy/` | Electrosmith libDaisy (submodule, pinned to a release) |
-| `embedded/` | A2-Lite engine and `.namb` reader (submodule) |
+| `nam-a2-engine/` | A2-Lite engine and `.namb` reader (submodule) |
 | `daisyConvol/` | VZtec's partitioned convolver for cab IRs (submodule, pinned to v0.1.0) |
 | `app/` | Companion web app, built on the [TONE3000 API](https://www.tone3000.com/api): TONE3000 login, preset builder, WebUSB flashing — see [`app/README.md`](app/README.md) |
 | `pack_models.py`, `convert_ir.py`, `pydfu.py` | Command-line preset bank builder and flasher |
@@ -156,7 +156,7 @@ make
 ```
 
 libDaisy, the A2 engine and the IR convolver are git submodules pinned to releases (`libDaisy/` at v9.0.0, the
-first release that knows the Daisy Seed3; `embedded/`; `daisyConvol/` at v0.1.0). The first `make` builds
+first release that knows the Daisy Seed3; `nam-a2-engine/`; `daisyConvol/` at v0.1.0). The first `make` builds
 libDaisy's static library, after which only the firmware rebuilds. If you cloned without `--recurse-submodules`,
 run `git submodule update --init --recursive`. To build against a libDaisy checkout elsewhere, pass
 `LIBDAISY_DIR=/path/to/libDaisy`. `make libdaisy` rebuilds the library, `make clean-all` cleans both.

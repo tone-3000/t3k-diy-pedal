@@ -1,6 +1,6 @@
-[submodule "embedded"]
-	path = embedded
-	url = https://github.com/tone-3000/embedded
+[submodule "nam-a2-engine"]
+	path = nam-a2-engine
+	url = https://github.com/tone-3000/nam-a2-engine
 [submodule "libDaisy"]
 	path = libDaisy
 	url = https://github.com/electro-smith/libDaisy
