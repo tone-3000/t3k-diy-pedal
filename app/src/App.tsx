@@ -1,8 +1,8 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
 import { X } from 'lucide-react';
 import { PUBLISHABLE_KEY, REDIRECT_URI } from './config';
-import { startOAuthPopup, handleOAuthCallbackFromPopup } from './tone3000-client';
-import type { OAuthPopupOptions } from './tone3000-client';
+import { startOAuthRedirect, consumeOAuthCallback, hasOAuthCallback } from './tone3000-client';
+import type { OAuthOptions } from './tone3000-client';
 import { t3kClient } from './client';
 import type { Model, EmbeddedUser } from './types';
 import type { Preset, BlockKind, NamKind, Slot } from './lib/flash';
@@ -23,36 +23,17 @@ import { FlashDialog } from './components/FlashDialog';
 import { FirmwareDialog } from './components/FirmwareDialog';
 import { Spinner } from './components/Spinner';
 
-// Popup side of the OAuth flow: relay the callback to the opener and close.
-// BroadcastChannel covers the case where window.opener was cleared by a cross-origin login.
-(function relayPopupCallback() {
-  if (!(window.opener || sessionStorage.getItem('t3k_popup_mode') === '1')) return;
-  const q = new URLSearchParams(window.location.search);
-  if (!q.has('code') && !(q.has('error') && q.has('state')) && !q.has('canceled')) return;
-  const msg = {
-    type: 't3k_oauth_callback',
-    code: q.get('code'),
-    state: q.get('state'),
-    error: q.get('error'),
-    tone_id: q.get('tone_id'),
-    canceled: q.get('canceled') === 'true',
-  };
-  if (window.opener) {
-    window.opener.postMessage(msg, window.location.origin);
-  } else {
-    const bc = new BroadcastChannel('t3k_oauth');
-    bc.postMessage(msg);
-    bc.close();
-  }
-  window.close();
-})();
+// This load may be TONE3000 redirecting back from login or the tone browser.
+// Consume it once at module load (StrictMode runs effects twice).
+const returning = hasOAuthCallback();
+const oauthResult = consumeOAuthCallback(PUBLISHABLE_KEY, REDIRECT_URI);
 
 const KINDS = ['nam', 'nam2', 'ir'] as const;
-const LOGIN_OPTIONS: OAuthPopupOptions = { menubar: true };
+const LOGIN_OPTIONS: OAuthOptions = { menubar: true };
 // Slot 1 is an A2 capture. Slot 2 takes a second capture or a cab IR, so its
 // picker is open to both formats and every gear but spaces (room/reverb IRs);
 // IR tones pass through the architecture filter untouched.
-const SELECT_OPTIONS: Record<Slot, OAuthPopupOptions> = {
+const SELECT_OPTIONS: Record<Slot, OAuthOptions> = {
   1: { prompt: 'select_tone', format: 'nam', architecture: 2, menubar: true, preview: true },
   2: { prompt: 'select_tone', architecture: 2, gears: 'amp_amp-cab_pedal_outboard_cab_experimental', menubar: true, preview: true },
 };
@@ -63,7 +44,8 @@ const restored = loadPresets();
 
 export default function App() {
   const [user, setUser] = useState<EmbeddedUser | null>(null);
-  const [entered, setEntered] = useState(false);
+  // Coming back from the tone browser (already signed in): skip the splash.
+  const [entered, setEntered] = useState(() => returning && t3kClient.isConnected());
   const [presets, setPresets] = useState<Preset[]>(() => restored?.presets ?? emptyPresets());
   const [selected, setSelected] = useState(restored?.selected ?? 0);
   const [previewInput, setPreviewInput] = useState<string | null>(restored?.previewInput ?? null);
@@ -72,7 +54,8 @@ export default function App() {
   // Number of .nam downloads in flight (restore and sync check several at once).
   const [checkCount, setCheckCount] = useState(0);
   const checking = checkCount > 0;
-  const [browsing, setBrowsing] = useState(false);
+  // Waiting on TONE3000: navigating away, or exchanging the code on return.
+  const [browsing, setBrowsing] = useState(returning);
   const [syncing, setSyncing] = useState(false);
   const [flashOpen, setFlashOpen] = useState(false);
   // The prebuilt firmware this build ships (public/firmware/), if any.
@@ -80,9 +63,6 @@ export default function App() {
   const [firmwareOpen, setFirmwareOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const popup = useRef<Window | null>(null);
-  // Which chain slot the open select popup is for.
-  const target = useRef<{ preset: number; slot: Slot }>({ preset: 0, slot: 1 });
 
   const updatePreset = (i: number, fn: (p: Preset) => Preset) =>
     setPresets((prev) => prev.map((p, j) => (j === i ? fn(p) : p)));
@@ -164,22 +144,24 @@ export default function App() {
     if (entered) checkPending(presets);
   }, [entered]);
 
+  // Finish a login or tone selection that redirected back to this page.
   useEffect(() => {
-    const onMessage = async (event: MessageEvent) => {
-      if (event.data?.type !== 't3k_oauth_callback') return;
+    let live = true;
+    oauthResult.then(async (result) => {
+      if (!live || !result) return;
       setBrowsing(false);
-      const result = await handleOAuthCallbackFromPopup(PUBLISHABLE_KEY, REDIRECT_URI, event);
-      if (!result) return;
       if (!result.ok) {
         if (result.error !== 'canceled') setError('Sign in failed. Try again.');
         return;
       }
       t3kClient.setTokens(result.tokens);
       setEntered(true);
-      if (!user) t3kClient.getUser().then(setUser).catch(() => {});
-      if (result.canceled || !result.toneId) return;
+      t3kClient.getUser().then(setUser).catch(() => {});
+      const target = result.returnData as { preset: number; slot: Slot } | undefined;
+      if (result.canceled || !result.toneId || !target) return;
 
-      const { preset: i, slot } = target.current;
+      const { preset: i, slot } = target;
+      setSelected(i);
       setLoading(true);
       try {
         const [tone, list] = await Promise.all([
@@ -207,40 +189,27 @@ export default function App() {
       } finally {
         setLoading(false);
       }
-    };
-
-    window.addEventListener('message', onMessage);
-    const bc = new BroadcastChannel('t3k_oauth');
-    bc.onmessage = onMessage;
+    });
     return () => {
-      window.removeEventListener('message', onMessage);
-      bc.close();
+      live = false;
     };
-  }, [user]);
+  }, []);
 
-  // Clear the browsing state if the popup is closed without a result.
+  // Back from TONE3000 via the back button (page restored from bfcache): not waiting anymore.
   useEffect(() => {
-    if (!browsing) return;
-    const id = setInterval(() => {
-      if (popup.current?.closed) {
-        setBrowsing(false);
-        popup.current = null;
-      }
-    }, 500);
-    return () => clearInterval(id);
-  }, [browsing]);
+    const onShow = (e: PageTransitionEvent) => e.persisted && setBrowsing(false);
+    window.addEventListener('pageshow', onShow);
+    return () => window.removeEventListener('pageshow', onShow);
+  }, []);
 
-  const open = async (options: OAuthPopupOptions) => {
+  const open = (options: OAuthOptions, returnData?: { preset: number; slot: Slot }) => {
     setError(null);
     setBrowsing(true);
-    popup.current = await startOAuthPopup(PUBLISHABLE_KEY, REDIRECT_URI, options);
+    startOAuthRedirect(PUBLISHABLE_KEY, REDIRECT_URI, options, returnData);
   };
   const signedIn = !!user || t3kClient.isConnected();
   const enter = () => (signedIn ? setEntered(true) : open(LOGIN_OPTIONS));
-  const select = (slot: Slot) => {
-    target.current = { preset: selected, slot };
-    open(SELECT_OPTIONS[slot]);
-  };
+  const select = (slot: Slot) => open(SELECT_OPTIONS[slot], { preset: selected, slot });
   const remove = (kind: BlockKind) => updatePreset(selected, (p) => ({ ...p, [kind]: null }));
 
   const preset = presets[selected];
