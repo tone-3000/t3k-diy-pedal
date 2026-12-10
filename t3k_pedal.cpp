@@ -1,9 +1,9 @@
 // t3k_pedal — Neural Amp Modeler firmware for the TONE3000 × Daisy DIY Pedal
 // (T3K Pedal: a Daisy Seed on the nam-pedal-diy board).
 //
-// Inference uses the A2-Lite Cortex-M7 engine from tone-3000/embedded (git
-// submodule at embedded/): dependency-free C with generated Thumb-2/FPv5
-// kernels.  Engine code runs from ITCM, captures and engine instances live in
+// Inference uses the A2-Lite Cortex-M7 engine from tone-3000/nam-a2-engine
+// (git submodule at nam-a2-engine/): dependency-free C with Thumb-2/FPv5
+// assembly kernels.  Engine code runs from ITCM, captures and engine instances live in
 // DTCM, and the ring buffers in AXI SRAM, as the engine's README recommends.
 //
 // Presets are read from a bank in QSPI flash at MODEL_BANK_ADDR, written by

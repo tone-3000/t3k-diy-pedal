@@ -15,11 +15,11 @@ GCC_PATH ?=
 LIBDAISY_DIR ?= libDaisy
 SYSTEM_FILES_DIR = $(LIBDAISY_DIR)/core
 
-# NAM A2 engines (tone-3000/embedded, git submodule pinned to a release).
+# NAM A2 engines (tone-3000/nam-a2-engine, git submodule).
 # The A2-Lite Cortex-M7 engine and the .namb reader are built from here.
-EMBEDDED_DIR = embedded
-A2LITE_DIR   = $(EMBEDDED_DIR)/engines/cortex-m7/a2lite
-NAMB_DIR     = $(EMBEDDED_DIR)/namb
+A2_ENGINE_DIR = nam-a2-engine
+A2LITE_DIR    = $(A2_ENGINE_DIR)/engines/cortex-m7/a2lite
+NAMB_DIR      = $(A2_ENGINE_DIR)/namb
 
 CPP_SOURCES = t3k_pedal.cpp
 C_SOURCES = $(A2LITE_DIR)/nam_a2lite.c $(NAMB_DIR)/namb_reader.c
@@ -85,7 +85,7 @@ $(BUILD_DIR)/conv_engine.o: CPPFLAGS += -fno-fast-math
 
 $(BUILD_DIR)/nam_a2lite.o $(BUILD_DIR)/t3k_pedal.o: $(A2LITE_DIR)/nam_a2lite.h
 
-ITCM_LDS = $(EMBEDDED_DIR)/bench/cortex-m7/daisy_seed/itcm_section.lds
+ITCM_LDS = $(A2_ENGINE_DIR)/bench/cortex-m7/daisy_seed/itcm_section.lds
 ITCM_EXTRA_OBJS = conv_engine fft_backend_cmsis arm_cfft_f32 arm_cfft_radix8_f32 \
                   arm_rfft_fast_f32 cmsis_bitreversal
 $(BUILD_DIR)/$(TARGET).lds: $(SYSTEM_FILES_DIR)/STM32H750IB_qspi.lds $(ITCM_LDS) Makefile | $(BUILD_DIR)
