@@ -1,4 +1,4 @@
-// TONE3000 OAuth (PKCE, select-tone popup flow) and authenticated API client.
+// TONE3000 OAuth (PKCE, same-tab redirect flow) and authenticated API client.
 
 import { T3K_API } from './config';
 import type { EmbeddedUser, Tone, Model, PaginatedResponse } from './types';
@@ -13,7 +13,7 @@ export type OAuthCallbackResult =
   | { ok: true; tokens: T3KTokens; toneId?: string; canceled?: boolean }
   | { ok: false; error: string };
 
-export interface OAuthPopupOptions {
+export interface OAuthOptions {
   prompt?: 'select_tone'; // omit for plain login
   gears?: string; // underscore-separated, e.g. 'amp_pedal'
   format?: 'nam' | 'ir';
@@ -53,21 +53,29 @@ async function tokenRequest(body: Record<string, string>): Promise<T3KTokens> {
   };
 }
 
-// OAuth popup
+// OAuth redirect (same tab)
 
-/** Open TONE3000 login (or the tone browser) in a popup. The result arrives via postMessage or BroadcastChannel. */
-export async function startOAuthPopup(
+const VERIFIER_KEY = 't3k_code_verifier';
+const STATE_KEY = 't3k_state';
+const RETURN_KEY = 't3k_oauth_return';
+
+/**
+ * Send this tab to TONE3000 login (or the tone browser). It comes back to
+ * redirectUri with the result in the query; read it with consumeOAuthCallback.
+ * `returnData` is kept in sessionStorage and handed back with the result.
+ */
+export async function startOAuthRedirect(
   publishableKey: string,
   redirectUri: string,
-  options: OAuthPopupOptions = {},
-): Promise<Window | null> {
-  // The popup copies sessionStorage on open; clear the flag here so only the popup keeps it.
-  sessionStorage.setItem('t3k_popup_mode', '1');
-
+  options: OAuthOptions = {},
+  returnData?: unknown,
+): Promise<void> {
   const codeVerifier = randomBase64url(32);
   const state = randomBase64url(16);
-  sessionStorage.setItem('t3k_code_verifier', codeVerifier);
-  sessionStorage.setItem('t3k_state', state);
+  sessionStorage.setItem(VERIFIER_KEY, codeVerifier);
+  sessionStorage.setItem(STATE_KEY, state);
+  if (returnData === undefined) sessionStorage.removeItem(RETURN_KEY);
+  else sessionStorage.setItem(RETURN_KEY, JSON.stringify(returnData));
 
   const url = new URL(`${T3K_API}/api/v1/oauth/authorize`);
   const params: Record<string, string> = {
@@ -86,37 +94,48 @@ export async function startOAuthPopup(
   if (options.preview) params.preview = 'true';
   for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
 
-  const width = 480;
-  const height = 700;
-  const left = Math.round(window.screenX + (window.outerWidth - width) / 2);
-  const top = Math.round(window.screenY + (window.outerHeight - height) / 2);
-  const popup = window.open(
-    url.toString(),
-    't3k_select',
-    `width=${width},height=${height},left=${left},top=${top},toolbar=no,menubar=no,location=no,status=no,resizable=yes,scrollbars=yes`,
-  );
-  sessionStorage.removeItem('t3k_popup_mode');
-  return popup;
+  window.location.assign(url.toString());
 }
 
-/** Verify state and exchange the code relayed from the popup. Returns null for unrelated events. */
-export async function handleOAuthCallbackFromPopup(
+/** True when this page load is TONE3000 redirecting back with an OAuth result. */
+export function hasOAuthCallback(): boolean {
+  const q = new URLSearchParams(window.location.search);
+  return q.has('code') || (q.has('error') && q.has('state')) || q.has('canceled');
+}
+
+/**
+ * If this page load is an OAuth return, strip the params from the URL, verify
+ * state and exchange the code. Returns null when there is no callback.
+ */
+export async function consumeOAuthCallback(
   publishableKey: string,
   redirectUri: string,
-  event: MessageEvent,
-): Promise<OAuthCallbackResult | null> {
-  if (event.data?.type !== 't3k_oauth_callback') return null;
-  const { code, state, error, tone_id: toneId, canceled } = event.data;
+): Promise<(OAuthCallbackResult & { returnData?: unknown }) | null> {
+  if (!hasOAuthCallback()) return null;
+  const q = new URLSearchParams(window.location.search);
+  const code = q.get('code');
+  const state = q.get('state');
+  const error = q.get('error');
+  const toneId = q.get('tone_id') ?? undefined;
+  const canceled = q.get('canceled') === 'true';
 
-  const storedState = sessionStorage.getItem('t3k_state');
-  const codeVerifier = sessionStorage.getItem('t3k_code_verifier');
-  sessionStorage.removeItem('t3k_state');
-  sessionStorage.removeItem('t3k_code_verifier');
+  // Drop the one-time params so a reload doesn't replay them.
+  for (const k of ['code', 'state', 'error', 'error_description', 'tone_id', 'canceled']) q.delete(k);
+  const search = q.toString();
+  window.history.replaceState(null, '', `${window.location.pathname}${search ? `?${search}` : ''}${window.location.hash}`);
 
-  if (state !== storedState) return { ok: false, error: 'state_mismatch' };
-  if (canceled && !code) return { ok: false, error: 'canceled' };
-  if (error) return { ok: false, error };
-  if (!code || !codeVerifier) return { ok: false, error: 'missing_code' };
+  const storedState = sessionStorage.getItem(STATE_KEY);
+  const codeVerifier = sessionStorage.getItem(VERIFIER_KEY);
+  const rawReturn = sessionStorage.getItem(RETURN_KEY);
+  sessionStorage.removeItem(STATE_KEY);
+  sessionStorage.removeItem(VERIFIER_KEY);
+  sessionStorage.removeItem(RETURN_KEY);
+  const returnData = rawReturn ? (JSON.parse(rawReturn) as unknown) : undefined;
+
+  if (!storedState || state !== storedState) return { ok: false, error: 'state_mismatch', returnData };
+  if (canceled && !code) return { ok: false, error: 'canceled', returnData };
+  if (error) return { ok: false, error, returnData };
+  if (!code || !codeVerifier) return { ok: false, error: 'missing_code', returnData };
 
   try {
     const tokens = await tokenRequest({
@@ -126,9 +145,9 @@ export async function handleOAuthCallbackFromPopup(
       redirect_uri: redirectUri,
       client_id: publishableKey,
     });
-    return { ok: true, tokens, toneId, ...(canceled ? { canceled: true } : {}) };
+    return { ok: true, tokens, toneId, ...(canceled ? { canceled: true } : {}), returnData };
   } catch (err) {
-    return { ok: false, error: (err as Error).message };
+    return { ok: false, error: (err as Error).message, returnData };
   }
 }
 

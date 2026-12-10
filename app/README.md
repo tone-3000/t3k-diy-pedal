@@ -7,7 +7,7 @@ needs no toolchain.
 
 ## Flow
 
-1. **Log in.** TONE3000 OAuth (PKCE) in a popup. The session is stored, so returning
+1. **Log in.** TONE3000 OAuth (PKCE), redirecting in the same tab. The session is stored, so returning
    users go straight to the presets.
 2. **Pick a preset.** Drag the on-screen rotary knob (or click an LED) to choose
    preset 1 to 4.
