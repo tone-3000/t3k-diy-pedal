@@ -352,7 +352,20 @@ h1, h2, h3, p { margin: 0; }
   border-radius: 8px;
   background: var(--raised);
 }
-.preview .neural-amp-modeler { display: flex; }
+.preview-play {
+  flex-shrink: 0;
+  width: 44px;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 50%;
+  background: var(--text);
+  color: var(--bg);
+  cursor: pointer;
+}
+.preview-play .spinner { border-color: rgba(0, 0, 0, 0.2); border-top-color: var(--bg); }
 .preview-text {
   flex: 1;
   min-width: 0;
