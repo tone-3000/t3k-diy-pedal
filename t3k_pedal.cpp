@@ -153,23 +153,11 @@ static volatile float gain          = 1.0f;
 static volatile float volume        = 1.0f;
 static std::atomic<bool> effect_active{true};
 
-// A2-Lite engine memory for the two NAM blocks, placed as the engine's README
-// recommends: captures and instances (head buffer, scratch, layer
-// descriptors) in DTCM; the ~100 KB of ring buffers per instance in AXI SRAM
-// behind the D-cache.  Block 2's instance is only used when a preset chains
-// two captures.
+// Only one side runs in the callback. Main prepares the other, including
+// both captures if present. Hot buffers live in DTCM and rings in AXI SRAM.
 static constexpr int                 kNumNamBlocks = 2;
-static NAM_DTCM nam_a2lite_weights_t nam_weights[kNumNamBlocks];
-static NAM_DTCM nam_a2lite_t         nam_inst[kNumNamBlocks];
-static nam_a2lite_state_t            nam_state[kNumNamBlocks];
-// Per-block gain staging, computed at preset load (see StageChain):
-//   nam_pre_gain   into the model: input calibration
-//   nam_post_gain  out of the model: calibrated hand-off or loudness normalize
-static volatile float                nam_pre_gain[kNumNamBlocks]  = {1.0f, 1.0f};
-static volatile float                nam_post_gain[kNumNamBlocks] = {1.0f, 1.0f};
-static volatile bool                 nam2_loaded  = false; // block 2 is a NAM capture
-static volatile bool                 model_loaded = false;
-static int                           first_nam    = 0;
+static NAM_DTCM nam_a2lite_weights_t nam_weights[2][kNumNamBlocks];
+static NAM_DTCM nam_a2lite_t         nam_inst[2][kNumNamBlocks];
 static PresetSwitch                  preset_switch;
 
 static constexpr size_t kMaxBlockSize = NAM_A2LITE_MAX_BUFFER_SIZE;
@@ -201,14 +189,31 @@ static constexpr ConvEngine::Config kConvConfig = MakeConvConfig();
 static_assert(ConvEngine::FastFloats(kConvConfig) > 0, "invalid convolver config");
 static_assert(ConvEngine::SlowFloats(kConvConfig) == 0, "cabinet IRs need no SDRAM");
 
-alignas(32) static NAM_DTCM float conv_fast[ConvEngine::FastFloats(kConvConfig)];
-alignas(32) static float conv_medium[ConvEngine::MediumFloats(kConvConfig)];
-alignas(32) static NAM_DTCM uint8_t
-                  conv_fft_tables[ConvEngine::FftTableBytes(kConvConfig)];
-static ConvEngine conv;
-static bool       conv_ready  = false; // Init succeeded
-static volatile bool  g_ir_loaded = false; // block 2 is a cabinet IR
-static volatile float g_ir_gain   = 1.0f;  // gain staging, see IrGain
+using ChainMemory = PresetMemory<ConvEngine::MediumFloats(kConvConfig)>;
+alignas(32) static ChainMemory memory[2];
+alignas(32) static NAM_DTCM float conv_fast[2][ConvEngine::FastFloats(kConvConfig)];
+alignas(32) static NAM_DTCM uint8_t conv_fft_tables[ConvEngine::FftTableBytes(kConvConfig)];
+static bool conv_ready = false;
+
+struct Chain
+{
+    ConvEngine conv;
+    float      pre[kNumNamBlocks];
+    float      post[kNumNamBlocks];
+    float      ir_gain;
+    int        count;
+    bool       has_ir;
+};
+static Chain chains[2];
+
+static bool InitCabinet(unsigned side)
+{
+    return chains[side].conv.Init(
+        kConvConfig,
+        {conv_fast[side], ConvEngine::FastFloats(kConvConfig), 0},
+        {memory[side].StartCabinet(), ConvEngine::MediumFloats(kConvConfig), 0},
+        {});
+}
 
 // ── Noise gate ────────────────────────────────────────────────────────────
 //
@@ -312,7 +317,6 @@ struct CaptureMeta
     float input_dbu    = 0.0f;
     float output_dbu   = 0.0f;
 };
-static CaptureMeta nam_meta[kNumNamBlocks];
 
 static float ReadF64(const uint8_t* p)
 {
@@ -371,19 +375,18 @@ static float NormalizeDb(const CaptureMeta& m)
     return m.has_loudness ? (kTargetLoudnessDb - m.loudness) : 0.0f;
 }
 
-// Compute every NAM block's pre/post gain for the loaded preset. Called from
-// InstallPreset once both blocks are known, before audio resumes.
+// Compute every NAM block's pre/post gain before publishing the new chain.
 //
 // Post-model gain is calibrated hand-off OR normalization, never both (as
 // in the plugin): the hand-off applies only to a NAM feeding another NAM
 // and only when it carries output_level_dbu; the last NAM block always
 // normalizes, so overall level doesn't swing with each capture's metadata.
-static void StageChain()
+static void StageChain(Chain& chain, const CaptureMeta* meta)
 {
-    const int last_nam = nam2_loaded ? 1 : 0;
+    const int last_nam = chain.count - 1;
     for(int slot = 0; slot <= last_nam; slot++)
     {
-        const CaptureMeta& m   = nam_meta[slot];
+        const CaptureMeta& m   = meta[slot];
         const float        pre = InputCalibrationDb(m);
         float              post;
         const char*        post_why;
@@ -397,8 +400,8 @@ static void StageChain()
             post     = NormalizeDb(m);
             post_why = m.has_loudness ? "normalize" : "normalize (no loudness: unity)";
         }
-        nam_pre_gain[slot]  = DbToGain(pre);
-        nam_post_gain[slot] = DbToGain(post);
+        chain.pre[slot]  = DbToGain(pre);
+        chain.post[slot] = DbToGain(post);
         (void)post_why; // only read by LOG
         LOG("  NAM %d staging: in %+.1f dB (%s)  out %+.1f dB (%s)",
             slot + 1,
@@ -470,20 +473,11 @@ static float IrGain(const float* taps, uint32_t n, float sample_rate)
 
 // ── Model loading ─────────────────────────────────────────────────────────
 
-// The bank is read-only until the next DFU reboot. Prepare everything
-// possible before asking the ISR to fade, including the IR's 64-point DFT.
-// There are still just two NAM engines and one convolver on the board.
-struct PendingPreset
-{
-    int         index;
-    PresetPlan  plan;
-    CaptureMeta meta[2];
-    float       ir_gain;
-    bool        ir_staged;
-};
-static PendingPreset pending;
+// The flash bank remains immutable until DFU reboot. Prepare on the
+// inactive side only. A failed or superseded request cannot affect audio.
+static PresetPlan pending;
 
-static bool PreparePreset(int idx)
+static bool PreparePreset(int idx, unsigned side)
 {
     const auto* base = reinterpret_cast<const uint8_t*>(MODEL_BANK_ADDR);
     const auto* bank = reinterpret_cast<const ModelBankHeader*>(base);
@@ -506,7 +500,7 @@ static bool PreparePreset(int idx)
 
     const auto* entries = reinterpret_cast<const PresetEntry*>(base + sizeof(*bank));
     const auto& e       = entries[idx];
-    auto&       plan    = pending.plan;
+    auto&       plan    = pending;
     LOG("Preparing preset %d: \"%.32s\"", idx + 1, e.name);
     if(!plan.Read(base, kBankBytes, bank->num_presets, e, kMaxIrLen))
     {
@@ -519,51 +513,21 @@ static bool PreparePreset(int idx)
     if(plan.count == 0)
         LOG("  preset is empty (no model assigned)");
 
-    pending.index     = idx;
-    pending.ir_staged = false;
+    Chain& chain = chains[side];
+    chain.count = plan.count;
+    chain.has_ir = plan.ir != nullptr;
     if(plan.ir)
     {
-        if(!conv_ready)
+        if(!conv_ready || !InitCabinet(side) || !chain.conv.SetIR(plan.ir, plan.taps))
             return false;
-        pending.ir_gain = IrGain(plan.ir, plan.taps, hw.AudioSampleRate());
-        if(!g_ir_loaded)
-        {
-            if(!conv.SetIR(plan.ir, plan.taps))
-                return false;
-            pending.ir_staged = true;
-        }
+        chain.ir_gain = IrGain(plan.ir, plan.taps, hw.AudioSampleRate());
     }
 
+    CaptureMeta meta[kNumNamBlocks];
     for(int i = 0; i < plan.count; ++i)
-        pending.meta[i] = ReadCaptureMeta(plan.data[i], i ? e.nam2_size : e.nam_size);
-
-    const int playing = !model_loaded ? 0 : (nam2_loaded ? 2 : 1);
-    return plan.Warm(playing, first_nam, nam_weights, nam_inst, nam_state);
-}
-
-// Called at boot or after the ISR acknowledges FadeOut. SetIR rejects bad
-// input before writing. Warm only packs previously validated A2-Lite weights.
-static bool InstallPreset()
-{
-    auto& plan = pending.plan;
-    if(plan.ir && !pending.ir_staged && !conv.SetIR(plan.ir, plan.taps))
-        return false;
-    if(!plan.Warm(0, 0, nam_weights, nam_inst, nam_state))
-        return false;
-
-    first_nam    = plan.first;
-    model_loaded = plan.count != 0;
-    nam2_loaded  = plan.count == 2;
-    g_ir_loaded  = plan.ir != nullptr;
-    if(g_ir_loaded)
-        g_ir_gain = pending.ir_gain;
-    if(model_loaded)
-    {
-        for(int i = 0; i < plan.count; ++i)
-            nam_meta[i] = pending.meta[i];
-        StageChain();
-    }
-    return true;
+        meta[i] = ReadCaptureMeta(plan.data[i], i ? e.nam2_size : e.nam_size);
+    StageChain(chain, meta);
+    return plan.Bind(nam_weights[side], nam_inst[side], memory[side]);
 }
 
 // ── UI helpers ────────────────────────────────────────────────────────────
@@ -641,38 +605,51 @@ static void PrintBankDirectory()
     hw.PrintLine("T3K-BANK-END");
 }
 
-// Always service the handoff, even between detents. A bad bank entry
-// keeps the last playable slot and LED. Retry only after rotating away.
+// Keep playing the last accepted preset throughout preparation. A newer
+// detent supersedes unfinished work. Never publish between detents.
 static void ServicePresetSwitch(int selected)
 {
     static int last_selection = current_preset;
-    if(preset_switch.CanInstall())
-    {
+    static int preparing = -1;
+    static int published = -1;
 #ifdef LOGGING
-        const int staged = pending.plan.warmed;
-        const uint32_t start = System::GetNow();
+    static uint32_t start;
 #endif
-        const bool ok = InstallPreset();
-        preset_switch.Publish();
-        if(ok)
-        {
-            current_preset = pending.index;
-            UpdatePresetLeds(current_preset);
-        }
-        LOG("Preset %d: %s, %d NAM staged, install %lu ms",
-            pending.index + 1, ok ? "ready" : "failed", staged,
+    if(!preset_switch.Ready())
+        return;
+
+    if(published >= 0)
+    {
+        current_preset = published;
+        published = -1;
+        UpdatePresetLeds(current_preset);
+        LOG("Preset %d active after %lu ms", current_preset + 1,
             (unsigned long)(System::GetNow() - start));
+    }
+
+    const unsigned idle = preset_switch.Playing() ^ 1u;
+    if(selected >= 0 && selected != last_selection)
+    {
+        last_selection = selected;
+        preparing = -1;
+        if(selected == current_preset || (uint32_t)selected >= GetBankNumPresets())
+            return;
+#ifdef LOGGING
+        start = System::GetNow();
+#endif
+        if(PreparePreset(selected, idle))
+            preparing = selected;
+        else
+            LOG("Rejected preset %d, keeping preset %d", selected + 1, current_preset + 1);
+        // Re-read the rotary after potentially lengthy validation or IR analysis.
         return;
     }
-    if(!preset_switch.Ready() || selected < 0 || selected == last_selection)
-        return;
-    last_selection = selected;
-    if(selected == current_preset || (uint32_t)selected >= GetBankNumPresets())
-        return;
-    if(PreparePreset(selected))
-        preset_switch.Request();
-    else
-        LOG("Rejected preset %d, keeping preset %d", selected + 1, current_preset + 1);
+    if(preparing >= 0 && selected == preparing && pending.WarmStep(nam_inst[idle]))
+    {
+        published = preparing;
+        preparing = -1;
+        preset_switch.Publish(idle);
+    }
 }
 
 // Reads the 4 rotary switch position pins. Exactly one should read
@@ -702,11 +679,11 @@ static int ReadRotaryPreset()
 // The convolver runs kConvBlock-sample blocks, so a callback's block is fed
 // through it in slices; zero added latency either way. src and dst may alias.
 
-static void IrProcess(const float* src, float* dst, uint32_t block_size)
+static void IrProcess(Chain& chain, const float* src, float* dst, uint32_t block_size)
 {
     for(uint32_t i = 0; i < block_size; i += kConvBlock)
-        conv.ProcessBlock(src + i, dst + i, kConvBlock);
-    const float g = g_ir_gain;
+        chain.conv.ProcessBlock(src + i, dst + i, kConvBlock);
+    const float g = chain.ir_gain;
     for(uint32_t i = 0; i < block_size; i++)
         dst[i] *= g;
 }
@@ -723,14 +700,14 @@ static void IrProcess(const float* src, float* dst, uint32_t block_size)
 // Each NAM block is wrapped in its pre gain (input calibration) and post
 // gain (calibrated hand-off or loudness normalize); the IR's gain staging is
 // applied inside IrProcess. See StageChain / IrGain.
-static inline void NamBlock(int slot, float* in, float* out, size_t num_frames)
+static inline void NamBlock(unsigned side, int slot, float* in, float* out, size_t num_frames)
 {
-    const float pre  = nam_pre_gain[slot];
-    const float post = nam_post_gain[slot];
+    const float pre  = chains[side].pre[slot];
+    const float post = chains[side].post[slot];
     if(pre != 1.0f)
         for(size_t i = 0; i < num_frames; i++)
             in[i] *= pre;
-    nam_a2lite_process(&nam_inst[first_nam ^ slot],
+    nam_a2lite_process(&nam_inst[side][slot],
                        (const float* const*)&in,
                        &out,
                        (int)num_frames);
@@ -739,20 +716,21 @@ static inline void NamBlock(int slot, float* in, float* out, size_t num_frames)
             out[i] *= post;
 }
 
-static inline const float* ProcessChain(size_t num_frames)
+static inline const float* ProcessChain(unsigned side, size_t num_frames)
 {
-    NamBlock(0, mono_in, mono_out, num_frames);
+    Chain& chain = chains[side];
+    NamBlock(side, 0, mono_in, mono_out, num_frames);
     float* out = mono_out;
 
     // Block 2: second capture or cabinet IR, each mono_out → mono_in.
-    if(nam2_loaded)
+    if(chain.count == 2)
     {
-        NamBlock(1, mono_out, mono_in, num_frames);
+        NamBlock(side, 1, mono_out, mono_in, num_frames);
         out = mono_in;
     }
-    else if(g_ir_loaded)
+    else if(chain.has_ir)
     {
-        IrProcess(mono_out, mono_in, num_frames);
+        IrProcess(chain, mono_out, mono_in, num_frames);
         out = mono_in;
     }
 
@@ -772,11 +750,10 @@ static volatile uint32_t  cb_cycles          = 0; // last block
 static volatile uint32_t  cb_max_cycles      = 0;
 static volatile uint32_t  cb_overruns        = 0;
 
-static inline void RenderAudio(const float* in, float* out, size_t num_frames, bool active)
+static inline void RenderAudio(unsigned side, const float* in, float* out,
+                               size_t num_frames, bool active)
 {
-    // During a handoff, explicit bypass may render here but must never
-    // read model_loaded or any other state being installed by main.
-    if(active && model_loaded)
+    if(active && chains[side].count)
     {
         for(size_t i = 0; i < num_frames; i++)
         {
@@ -786,7 +763,7 @@ static inline void RenderAudio(const float* in, float* out, size_t num_frames, b
             mono_in[i] = gate.Process(x) * gain;
         }
 
-        const float* chain_out = ProcessChain(num_frames);
+        const float* chain_out = ProcessChain(side, num_frames);
 
         for(size_t i = 0; i < num_frames; i++)
         {
@@ -820,7 +797,9 @@ static void AudioCallback(AudioHandle::InterleavingInputBuffer  in,
     const uint32_t cyc0 = DWT->CYCCNT;
     cb_count++;
     preset_switch.Process(effect_active.load(std::memory_order_relaxed), out, size / 2,
-                          [=](bool active) { RenderAudio(in, out, size / 2, active); });
+                          [=](unsigned side, bool active) {
+                              RenderAudio(side, in, out, size / 2, active);
+                          });
 
     const uint32_t elapsed = DWT->CYCCNT - cyc0;
     cb_cycles              = elapsed;
@@ -877,13 +856,9 @@ int main(void)
 
     hw.SetAudioBlockSize(kMaxBlockSize);
 
-    // Cabinet convolver: lays out (and zeroes) its arenas and FFT plans, then
-    // moves the FFT twiddle / bit-reversal tables from QSPI into DTCM.
-    // The DWT cycle counter (enabled further down) feeds conv.perf().
-    conv_ready = conv.Init(kConvConfig,
-                           {conv_fast, ConvEngine::FastFloats(kConvConfig), 0},
-                           {conv_medium, ConvEngine::MediumFloats(kConvConfig), 0},
-                           {})
+    // Build the shared FFT plans and relocate their tables before audio
+    // starts. Both sides use this geometry and separate scratch buffers.
+    conv_ready = InitCabinet(0)
                  && daisyconvol::FftRelocateTables(conv_fft_tables,
                                                    sizeof(conv_fft_tables));
     LOG("Convolver: %s (block %u, IR up to %lu samples)",
@@ -941,8 +916,16 @@ int main(void)
     current_preset = boot_preset;
 
     LOG("Loading preset from bank at 0x%08lX", (unsigned long)MODEL_BANK_ADDR);
-    if(!PreparePreset(current_preset) || !InstallPreset())
+    if(PreparePreset(current_preset, 0))
+    {
+        while(!pending.WarmStep(nam_inst[0])) {}
+    }
+    else
+    {
+        chains[0].count = 0;
+        chains[0].has_ir = false;
         LOG("No valid preset at boot, passing input through");
+    }
     UpdatePresetLeds(current_preset);
 
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
@@ -951,7 +934,7 @@ int main(void)
 
 #ifdef LOGGING
     // One-shot benchmark of the loaded preset's chain against the block budget.
-    if(model_loaded)
+    if(chains[0].count)
     {
         constexpr int kRuns = 100;
         uint32_t      sum = 0, max = 0;
@@ -959,7 +942,7 @@ int main(void)
         {
             memset(mono_in, 0, sizeof(mono_in));
             const uint32_t t0 = DWT->CYCCNT;
-            ProcessChain(kMaxBlockSize);
+            ProcessChain(0, kMaxBlockSize);
             const uint32_t cy = DWT->CYCCNT - t0;
             sum += cy;
             if(cy > max)
@@ -967,8 +950,8 @@ int main(void)
         }
         const uint32_t avg = sum / kRuns;
         LOG("Benchmark %s%s (%d x %u frames, budget %lu cy): avg %lu (%.1f%%)  max %lu (%.1f%%)",
-            nam2_loaded ? "NAM + NAM" : "NAM",
-            g_ir_loaded ? " + IR" : "",
+            chains[0].count == 2 ? "NAM + NAM" : "NAM",
+            chains[0].has_ir ? " + IR" : "",
             kRuns,
             (unsigned)kMaxBlockSize,
             (unsigned long)kBlockBudgetCycles,
@@ -1135,10 +1118,11 @@ int main(void)
                 led_preset[1].Read() ? 1 : 0,
                 led_preset[2].Read() ? 1 : 0,
                 led_preset[3].Read() ? 1 : 0);
-            if(g_ir_loaded)
+            const Chain& playing = chains[preset_switch.Playing()];
+            if(playing.has_ir)
             {
                 // Per 16-sample engine block; x3 per audio callback.
-                const daisyconvol::Perf p = conv.perf();
+                const daisyconvol::Perf p = playing.conv.perf();
                 LOG("  IR conv: avg %lu cy  peak %lu cy  (x3 per callback)"
                     "  nonfinite=%lu",
                     (unsigned long)p.callback.Avg(),

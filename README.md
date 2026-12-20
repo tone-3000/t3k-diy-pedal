@@ -122,8 +122,9 @@ flashes.
 
 ## Performance
 
-Measured on the Daisy Seed3 at 480 MHz with a 48-frame block (1 ms deadline), whole audio callback including gate
-and EQ, zero overruns:
+The original steady-state measurements on a 480 MHz Daisy Seed3 used a 48-frame block (1 ms deadline)
+and included the gate and EQ. Those runs had zero overruns. They did not measure background preparation
+during a preset change.
 
 | Preset | CPU |
 | --- | --- |
@@ -194,11 +195,11 @@ command over USB serial and the pedal reboots into the bootloader by itself. The
 
 ### Switching while playing
 
-Turn the selector while playing. The current preset keeps playing while the pedal checks the new files,
-measures cabinet gain and warms any free NAM engine. The last block of the old sound fades out and the
-first block of the new sound fades in. Each fade takes 1 ms at 48 kHz. A switch can include a quiet gap
-if both engines were in use or the new sound needs both. The footswitch still passes your input through
-when bypassed.
+Turn the selector while playing. Your current preset keeps processing new notes while the pedal
+checks the next preset, prepares its cabinet and warms its captures. The preset LED follows the
+sound. Two-capture presets can take longer to prepare. The pedal switches on an audio block boundary
+and smooths the first 16 samples without inserting a mute or switching to clean guitar. Bypass
+continues to pass your input through.
 
 An unassigned position deliberately plays the clean input. A damaged capture or invalid cabinet instead
 leaves the previous slot and LED selected. Turn away and back to retry. If the pedal boots without a

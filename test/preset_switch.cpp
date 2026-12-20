@@ -1,5 +1,6 @@
 // Host regression tests. Use the pinned A2-Lite engine's portable C kernels.
 #include "preset_switch.h"
+#include "daisyconvol/conv_engine.h"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -21,85 +22,85 @@ void TestAudio()
     PresetSwitch handoff;
     Stereo out;
     int calls = 0;
-    bool empty = false;
     const float dry = 0.75f;
+    float wet[] = {-0.5f, -0.25f};
     auto block = [&](bool active) {
         out.fill(-2.f);
-        handoff.Process(active, out.data(), frames, [&](bool on) {
+        int before = calls;
+        handoff.Process(active, out.data(), frames, [&](unsigned side, bool on) {
             ++calls;
-            out.fill(on && !empty ? -0.5f : dry);
+            out.fill(on ? wet[side] : dry);
         });
+        assert(calls == before + 1); // No skipped or duplicate render.
     };
-
-    block(true);
-    assert(out.front() == -0.5f && handoff.Ready());
-    handoff.Request();
-    assert(!handoff.Ready() && !handoff.CanInstall());
-    block(true);
-    assert(handoff.CanInstall() && out.front() == -0.5f && out.back() == 0.f);
-    for(size_t i = 1; i < frames; ++i)
-        assert(out[2*i] > out[2*i-2] && out[2*i] == out[2*i+1]);
 
     for(int i = 0; i < 250; ++i)
     {
-        block(true);
-        assert(std::all_of(out.begin(), out.end(), [](float v) { return v == 0; }));
+        block(true); // Preparation can last any number of callback periods.
+        for(float s : out)
+            assert(s == wet[0]);
     }
-    assert(calls == 2);
-    block(false); // explicit bypass still works during the load
+    handoff.Publish(1);
+    assert(!handoff.Ready() && handoff.Playing() == 0);
+    block(true);
+    assert(handoff.Ready() && handoff.Playing() == 1);
+    for(size_t i = 0; i < frames; ++i)
+    {
+        assert(out[2*i] > wet[0] && out[2*i] <= wet[1]);
+        assert(out[2*i] == out[2*i+1]);
+        if(i > 0 && i < 16)
+            assert(out[2*i] > out[2*i-2]);
+        if(i >= 15)
+            assert(out[2*i] == wet[1]);
+    }
+
+    // An identical level stays exactly flat, even on the switching block.
+    wet[0] = wet[1];
+    handoff.Publish(0);
+    block(true);
+    for(float sample : out)
+        assert(sample == wet[1]);
+
+    // Explicit bypass is never smoothed or interrupted by a bank change.
+    handoff.Publish(1);
+    block(false);
     for(float sample : out)
         assert(sample == dry);
-    handoff.Publish();
-    assert(!handoff.CanInstall() && !handoff.Ready());
+    assert(handoff.Ready() && handoff.Playing() == 1);
     block(true);
-    assert(out.front() == 0.f && out.back() == -0.5f && handoff.Ready());
-    for(size_t i = 1; i < frames; ++i)
-        assert(out[2*i] < out[2*i-2] && out[2*i] == out[2*i+1]);
+    assert(out.front() == wet[1]);
 
-    // Assigned -> deliberate empty fades back to dry.
-    handoff.Request();
+    // Only a deliberate empty selection returns to dry when active.
+    wet[0] = dry;
+    handoff.Publish(0);
     block(true);
-    empty = true;
-    handoff.Publish();
-    block(true);
-    assert(out.front() == 0 && out.back() == dry);
+    assert(out.back() == dry);
     block(true);
     assert(out.front() == dry && out.back() == dry);
-
-    // Bypassed throughout a switch, including the two transition blocks.
-    handoff.Request();
-    block(false);
-    assert(out.front() == dry && out.back() == dry && handoff.CanInstall());
-    empty = false;
-    handoff.Publish();
-    block(false);
-    assert(out.front() == dry && out.back() == dry && handoff.Ready());
 }
 
 void TestHandoff()
 {
     PresetSwitch handoff;
     std::atomic<bool> stop{false};
-    int installed = 0;
-    int heard     = 0;
+    int installed[] = {0, -1};
+    int heard = 0;
     std::thread audio([&] {
         Stereo out{};
         while(!stop.load())
-            handoff.Process(true, out.data(), frames, [&](bool) {
-                assert(installed >= 0);
-                heard = installed;
+            handoff.Process(true, out.data(), frames, [&](unsigned side, bool) {
+                assert(installed[side] >= 0);
+                assert(installed[side] == heard || installed[side] == heard + 1);
+                heard = installed[side];
             });
     });
     for(int i = 1; i <= 1000; ++i)
     {
-        handoff.Request();
-        while(!handoff.CanInstall())
-            std::this_thread::yield();
-        assert(heard == i - 1);
-        installed = -1;
+        unsigned idle = handoff.Playing() ^ 1u;
+        installed[idle] = -1;
         std::this_thread::yield();
-        installed = i;
-        handoff.Publish();
+        installed[idle] = i;
+        handoff.Publish(idle);
         while(!handoff.Ready())
             std::this_thread::yield();
     }
@@ -108,28 +109,59 @@ void TestHandoff()
     assert(heard == 1000);
 }
 
+using daisyconvol::ConvEngine;
+constexpr auto config = [] {
+    ConvEngine::Config c;
+    c.block_size       = 16;
+    c.max_ir_len       = 4096;
+    c.allow_background = false;
+    return c;
+}();
+
 struct Engines
 {
     nam_a2lite_weights_t weight[2];
-    nam_a2lite_t         inst[2];
-    nam_a2lite_state_t   state[2];
+    nam_a2lite_t inst[2];
+    PresetMemory<ConvEngine::MediumFloats(config)> memory;
+    alignas(32) float fast[ConvEngine::FastFloats(config)];
+    ConvEngine conv;
 
-    void Warm(PresetPlan& p, int playing, int first)
+    void Bind(PresetPlan& p)
     {
-        assert(p.Warm(playing, first, weight, inst, state));
+        if(p.ir)
+        {
+            float* medium = memory.StartCabinet();
+            assert(reinterpret_cast<uintptr_t>(medium) % 32 == 0);
+            assert(conv.Init(config, {fast, ConvEngine::FastFloats(config), 0},
+                             {medium, ConvEngine::MediumFloats(config), 0}, {}));
+            assert(conv.SetIR(p.ir, p.taps));
+        }
+        assert(p.Bind(weight, inst, memory));
     }
 
-    std::array<float, frames> Render(int first, int count)
+    void Reference(PresetPlan& p)
+    {
+        Bind(p);
+        for(int i = 0; i < p.count; ++i)
+            nam_a2lite_prewarm(&inst[i]);
+    }
+
+    std::array<float, frames> Render(const PresetPlan& p)
     {
         std::array<float, frames> signal{};
         signal[0] = 0.1f;
-        for(int i = 0; i < count; ++i)
+        for(int i = 0; i < p.count; ++i)
         {
             std::array<float, frames> tmp{};
             const float* in = signal.data();
             float* out = tmp.data();
-            nam_a2lite_process(&inst[first ^ i], &in, &out, (int)frames);
+            nam_a2lite_process(&inst[i], &in, &out, (int)frames);
             signal = tmp;
+        }
+        if(p.ir)
+        {
+            for(size_t i = 0; i < frames; i += 16)
+                conv.ProcessBlock(signal.data() + i, signal.data() + i, 16);
         }
         return signal;
     }
@@ -187,30 +219,56 @@ void TestPlan()
     assert(!read(p, pair) && p.status == NAMB_ERR_CRC);
     bank[pair.nam2_offset + 100] ^= 1;
 
-    static Engines live{}, fresh{};
-    for(int old = 0; old <= 2; ++old)
-        for(int first = 0; first <= 1; ++first)
-            for(const auto& target : {one, pair})
+    const float impulse = 0.8f;
+    memcpy(bank.data() + cab.ir_offset, &impulse, sizeof(impulse));
+    memcpy(bank.data() + cab.ir_offset + 768, &impulse, sizeof(impulse));
+
+    // Re-use both physical sides across changes, including IR -> dual NAM
+    // and dual NAM -> IR in the same union. The reference FFT is single
+    // threaded, so calls on the two banks are interleaved, never parallel.
+    static Engines live[2]{}, reference{};
+    const PresetEntry slots[] = {{}, one, pair, cab};
+    for(unsigned side : {0u, 1u})
+        for(const auto& old : slots)
+            for(const auto& target : slots)
             {
                 PresetPlan current;
-                assert(read(current, pair));
-                current.first = first;
-                PresetPlan control = current;
-                live.Warm(current, 0, 0);
-                fresh.Warm(control, 0, 0);
-                assert(live.Render(first, old) == fresh.Render(first, old));
+                assert(read(current, old));
+                auto& playing = live[side];
+                auto& idle = live[side ^ 1u];
+                playing.Reference(current);
+                reference.Reference(current);
+                PresetSwitch handoff;
+                Stereo out;
+                auto render = [&](unsigned index, bool) {
+                    const auto signal = live[index].Render(index == side ? current : p);
+                    for(size_t i = 0; i < frames; ++i)
+                        out[2*i] = out[2*i + 1] = signal[i];
+                };
+                auto compare = [&](const PresetPlan& plan, size_t start) {
+                    handoff.Process(true, out.data(), frames, render);
+                    const auto expected = reference.Render(plan);
+                    for(size_t i = start; i < frames; ++i)
+                        assert(out[2*i] == expected[i] && out[2*i + 1] == expected[i]);
+                };
+                handoff.Publish(side);
+                compare(current, 0);
 
                 assert(read(p, target));
-                live.Warm(p, old, first);
-                assert(p.warmed == std::min(p.count, 2 - old));
-                assert(live.Render(first, old) == fresh.Render(first, old));
-                live.Warm(p, 0, 0);
-                assert(p.warmed == p.count);
-                PresetPlan reference;
-                assert(read(reference, target));
-                fresh.Warm(reference, 0, 0);
+                idle.Bind(p);
+                int calls = 0;
+                do
+                {
+                    compare(current, 0);
+                    ++calls;
+                } while(!p.WarmStep(idle.inst));
+                constexpr int blocks = (NAM_A2LITE_PREWARM_SAMPLES + frames - 1) / frames;
+                assert(calls == std::max(1, p.count * blocks));
+
+                reference.Reference(p);
+                handoff.Publish(side ^ 1u);
                 for(int block = 0; block < 16; ++block)
-                    assert(live.Render(p.first, p.count) == fresh.Render(0, p.count));
+                    compare(p, block == 0 ? 15 : 0);
             }
 }
 } // namespace
@@ -220,6 +278,6 @@ int main()
     TestAudio();
     TestHandoff();
     TestPlan();
-    std::puts("PASS: stereo ramps, bypass, empty slot, 250 mute blocks, 1000 handoffs,"
-              " corrupt banks and 12 real A2-Lite transitions");
+    std::puts("PASS: one render per callback, no mute, bypass, empty slot, 1000 handoffs,"
+              " corrupt banks and 32 A2-Lite / cabinet transitions");
 }

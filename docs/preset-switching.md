@@ -1,63 +1,83 @@
 # Checking rotary preset switches
 
-The pedal uses two A2-Lite engines and one convolver. A single-capture preset,
-including one with a cabinet IR, leaves a free engine. The next capture can warm
-in that engine while the old sound plays. The callback fades both output
-channels to zero over 48 frames, then releases the old engines to the main loop.
-The main loop finishes the new chain and publishes it for a 48-frame fade-in.
-Explicit footswitch bypass keeps passing dry audio throughout.
+Turn from a two-capture preset to another one. The old preset should respond
+to every new note until the new one takes over. The preset LED should follow
+the sound. An invalid selection keeps the previous sound and LED. An empty
+slot intentionally plays the clean input.
 
-## What stays in the quiet interval
+## How the handoff works
 
-The current A2-Lite revision warms a capture by processing 6,347 silent samples.
-The table counts whole warmups performed **after** fade-out. A cabinet counts as
-zero NAM engines. Replacing an active cabinet still requires installing its
-new filter in the single convolver while muted.
+The main loop prepares the inactive chain. It checks the complete bank entry,
+sets up any cabinet, sets levels and warms each A2-Lite capture with the
+same 6,347 silent samples as the pinned engine. That takes 133 chunks per
+capture. The loop checks the controls between chunks. Moving to a different
+detent cancels unfinished work. An ambiguous position pauses the warmup.
 
-| Old preset | Next preset | Before | After |
-| --- | --- | ---: | ---: |
-| One NAM | One NAM | 1 | 0 |
-| One NAM | Two NAMs | 2 | 1 |
-| Two NAMs | One NAM | 1 | 1 |
-| Two NAMs | Two NAMs | 2 | 2 |
-| Empty | One or two NAMs | 1 or 2 | 0 |
+The audio callback keeps processing live input through the old chain until
+the new one is ready. It then renders the new chain once and acknowledges
+the swap. Only then can the main loop reuse the previous chain's storage.
+The callback never waits for the main loop or runs two chains at once.
 
-Preparation still costs CPU. Audio interrupts can lengthen the time from
-turning the selector to hearing the next sound. The change removes the fixed
-3 ms sleep and avoids passing dry input during the handoff. It does not
-guarantee gapless playback or a specific total switch time.
+On the switching block the output moves from the last sample of the old
+chain to the fresh signal over 16 frames (one third of a millisecond at
+48 kHz). Both channels carry the same mono result. A constant signal at the
+same level stays flat. Bypass skips this smoothing.
+
+There is no scheduled mute or dry fallback between populated presets. The
+new cabinet starts with empty history and the old cabinet tail ends at the
+switch. A delayed IR, a quiet capture or the gate can still produce silence.
+The time from turning the knob to hearing the change depends on spare CPU
+time. A two-capture preset leaves less time for preparation.
+
+## Memory cost
+
+Each chain needs either a second NAM history or a cabinet arena. Both use
+the same storage on that side. The two sides share the read-only FFT tables.
+The firmware needs no additional hardware or bank format changes.
+
+| Linker region | Release at 4ab84df | New release | New logging | Available |
+| --- | ---: | ---: | ---: | ---: |
+| AXI SRAM | 295,592 B | 440,744 B | 440,744 B | 524,288 B |
+| DTCM | 30,008 B | 56,696 B | 56,696 B | 131,072 B |
+| ITCM | 23,832 B | 23,760 B | 23,864 B | 65,536 B |
+| External SDRAM | 0 B | 0 B | 0 B | Not required |
+
+These are linker totals from Arm GNU 15.2.1. Peak stack use remains unmeasured.
 
 ## Reproduce the host checks
 
-Run `make test-switch` at the repository root with the pinned submodules,
-a C compiler and a C++17 compiler. The test uses the portable kernels from
-the Cortex-M7 engine sources and the AC10 and Ampeg files in the A2 test set.
-It checks each arrangement of the two physical engines against a freshly
-warmed reference for 16 blocks. It also checks the previous sound during
-staging, a bad second capture, invalid flash offsets, a non-finite IR,
-deliberate empty slots and 1,000 handoffs between two host threads.
+Run `make test-switch` from the repository root with the pinned submodules,
+a C compiler and a C++17 compiler. The test uses the portable A2-Lite kernels,
+the AC10 and Ampeg files in the A2 test set, and daisyConvol's reference FFT.
 
-For the audio handoff test, the processed signal is a constant −0.5 and dry
-input is +0.75. During 250 simulated load blocks both outputs must be exactly
-zero and the renderer must not run. In bypass both must remain +0.75. These
-are synthetic levels that make even one leaked sample easy to identify.
+- All 16 pairs of empty, one NAM, two NAMs and NAM plus cabinet run on both
+  physical sides. Each old chain must match a fresh reference while the
+  other warms. From sample 16 onward the incoming chain must match a
+  freshly warmed reference across the rest of the 16 test blocks.
+- At synthetic levels of −0.50 and −0.25, the renderer must run exactly
+  once per callback, including 250 blocks waiting for the change. The
+  handoff must stay within those levels. A forced zero or the +0.75 dry
+  input would fail the check.
+- Other tests cover bypass, empty slots, bad offsets, a damaged second
+  capture, a non-finite IR and 1,000 handoffs between two host threads.
 
 ## Check on a Daisy board
 
 1. Build release and `LOGGING=1` separately. Flash a test bank with one NAM,
    one NAM plus a 4,096-tap cabinet, two NAMs and an empty slot.
 2. Record a repeatable dry source alongside the pedal output. Switch among
-   all four slots in both directions. Check for clean input during the empty
-   slot and bypass, and no clean burst between two loaded positions.
-3. Hold a note through fast turns and stop between detents. The last valid
-   position must keep playing until the selector settles. Repeat while bypassed.
-4. With logging enabled, compare the number of staged captures to the table.
-   The install log covers only the work after fade-out, at millisecond clock
-   resolution. Check the callback maximum and overrun counter during staging.
-   Measure the audible gap from the release recording, since USB logging adds work.
+   all four slots in both directions. Check for clean input during bypass
+   and the empty slot, and for dry bursts or dropouts between loaded slots.
+3. Repeat with two different dual-NAM presets. Hold a note through fast turns,
+   play a new note during preparation and stop between detents. The last
+   accepted sound should keep responding. Repeat while bypassed.
+4. In the logging build, record the reported time to activation, callback
+   maximum and overrun count. Check that the maximum stays below the
+   480,000-cycle deadline at 480 MHz and that overruns stay at zero.
+   Verify the release recording separately because USB logging adds work.
 5. In a separate test bank, damage one byte in the second capture. Select the
    bad preset from a working one. Audio and the preset LED should stay on the
    previous slot. Restore the original bank after testing.
 
-The host tests and firmware cross-builds do not exercise physical switches,
-USB timing, the audio converter or interrupt headroom on a board.
+Host tests and firmware cross-builds cannot establish the switch time,
+audio quality or interrupt headroom on a physical board.

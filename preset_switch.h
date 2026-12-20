@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <new>
 
 extern "C"
 {
@@ -36,17 +37,38 @@ struct PresetEntry
 };
 static_assert(sizeof(PresetEntry) == 64, "PresetEntry must be 64 bytes");
 
+// Each side has a first NAM. The second block is a NAM or a cabinet,
+// never both. Begin the chosen member's lifetime in place on the idle
+// side. No heap, no SDRAM and no clearing a large temporary on the stack.
+template <size_t CabinetFloats>
+struct PresetMemory
+{
+    struct alignas(32) Cabinet { float samples[CabinetFloats]; };
+    nam_a2lite_state_t first;
+    union
+    {
+        nam_a2lite_state_t second;
+        Cabinet            cabinet;
+    };
+
+    float* StartCabinet() { return (new (&cabinet) Cabinet)->samples; }
+    nam_a2lite_state_t* StartNam(int i)
+    {
+        return i == 0 ? &first : new (&second) nam_a2lite_state_t;
+    }
+};
+
 // Bank data stays in memory-mapped flash. Only the main loop touches this
-// plan. Physical engine 0 or 1 can be first, independent of signal order.
+// plan and the inactive engines until it publishes a complete chain.
 struct PresetPlan
 {
     const uint8_t* data[2] = {};
     namb_model_t   nam[2]  = {};
     const float*   ir      = nullptr;
     uint32_t       taps    = 0;
-    int            first   = 0;
     int            count   = 0;
     int            warmed  = 0;
+    int            samples = 0;
     namb_status_t  status  = NAMB_OK;
 
     // Firmware uses -ffast-math. Inspect bits so NaN/Inf checks survive it.
@@ -111,69 +133,83 @@ struct PresetPlan
         return true;
     }
 
-    // First call while playing with the current engine count. Call again
-    // with zero only after audio has released the old chain.
-    bool Warm(int playing, int playing_first, nam_a2lite_weights_t* weights,
-              nam_a2lite_t* inst, nam_a2lite_state_t* state)
+    template <size_t N>
+    bool Bind(nam_a2lite_weights_t* weights, nam_a2lite_t* inst, PresetMemory<N>& memory)
     {
-        if(playing == 1)
-            first = playing_first ^ 1;
-        for(; warmed < count && warmed < 2 - playing; ++warmed)
+        for(int i = 0; i < count; ++i)
         {
-            const int   slot = first ^ warmed;
-            const auto& m    = nam[warmed];
-            if(nam_a2lite_load_weights(&weights[slot], m.weights, (int)m.weight_count))
+            if(nam_a2lite_load_weights(&weights[i], nam[i].weights, (int)nam[i].weight_count))
                 return false;
-            nam_a2lite_init(&inst[slot], &weights[slot], &state[slot]);
-            nam_a2lite_prewarm(&inst[slot]);
+            nam_a2lite_init(&inst[i], &weights[i], memory.StartNam(i));
         }
         return true;
     }
+
+    // Same silence and block sizes as the pinned nam_a2lite_prewarm.
+    // Yield to the controls after each chunk so a newer selection can win.
+    bool WarmStep(nam_a2lite_t* inst)
+    {
+        if(warmed == count)
+            return true;
+        constexpr int block = NAM_A2LITE_MAX_BUFFER_SIZE;
+        const int remaining = NAM_A2LITE_PREWARM_SAMPLES - samples;
+        const int n = remaining < block ? remaining : block;
+        const float silence[block] = {};
+        float scratch[block];
+        const float* in = silence;
+        float* out = scratch;
+        nam_a2lite_process(&inst[warmed], &in, &out, n);
+        samples += n;
+        if(samples == NAM_A2LITE_PREWARM_SAMPLES)
+        {
+            ++warmed;
+            samples = 0;
+        }
+        return warmed == count;
+    }
 };
 
-// Main requests the handoff. Only the callback may acknowledge it, after
-// the last access to the old chain. Never wait for the other side.
+// Single producer (main), single consumer (ISR). Main owns the inactive
+// side only after the callback acknowledges the previous publication.
 class PresetSwitch
 {
-    enum Phase : uint32_t { Playing, FadeOut, Loading, FadeIn };
-    static_assert(std::atomic<Phase>::is_always_lock_free, "ISR needs lock-free loads");
-    std::atomic<Phase> phase_{Playing};
+    static_assert(std::atomic<unsigned>::is_always_lock_free, "ISR needs lock-free loads");
+    std::atomic<unsigned> requested_{0}, playing_{0};
+    float previous_ = 0.f;
+    bool was_active_ = false;
 
   public:
-    bool Ready() const { return phase_.load(std::memory_order_acquire) == Playing; }
-    void Request() { phase_.store(FadeOut, std::memory_order_release); }
-    bool CanInstall() const { return phase_.load(std::memory_order_acquire) == Loading; }
-    void Publish() { phase_.store(FadeIn, std::memory_order_release); }
+    unsigned Playing() const { return playing_.load(std::memory_order_acquire); }
+    bool Ready() const { return Playing() == requested_.load(std::memory_order_relaxed); }
+    void Publish(unsigned side) { requested_.store(side, std::memory_order_release); }
 
-    // Interleaved stereo. An explicit footswitch bypass always plays dry.
+    // Render one real block even on the switching callback. Smooth a step
+    // over the first 16 frames (1/3 ms at 48 kHz) from the last mono output
+    // toward each fresh sample. The weights always sum to one. No overlap,
+    // delayed block, forced zero, or fallback dry path.
     template <class Render>
     void Process(bool active, float* out, size_t frames, Render render)
     {
-        const Phase p = phase_.load(std::memory_order_acquire);
-        if(active && p == Loading)
-        {
-            memset(out, 0, frames * 2 * sizeof(float));
+        if(!frames)
             return;
-        }
-        render(active);
-        if((p != FadeOut && p != FadeIn) || !frames)
-            return;
-        if(active)
+        const unsigned side = requested_.load(std::memory_order_acquire);
+        const bool changed = side != playing_.load(std::memory_order_relaxed);
+        render(side, active);
+        if(changed && active && was_active_)
         {
-            // Leave the full-level endpoint untouched even if the inverse
-            // length rounds down (47 * (1.f / 47) is not exactly one).
-            const size_t last = frames - 1;
-            const float step = last ? 1.f / last : 0.f;
-            const size_t zero = p == FadeOut ? last : 0;
-            out[2 * zero] = out[2 * zero + 1] = 0.f;
-            for(size_t i = 1; i < last; ++i)
+            constexpr size_t length = 16;
+            const size_t n = frames < length ? frames : length;
+            for(size_t i = 0; i + 1 < n; ++i)
             {
-                float g = step * (p == FadeOut ? last - i : i);
-                out[2 * i]     *= g;
-                out[2 * i + 1] *= g;
+                const float t = float(i + 1) / float(n);
+                const float s = previous_ + (out[2 * i] - previous_) * t;
+                out[2 * i] = out[2 * i + 1] = s;
             }
         }
-        phase_.store(p == FadeOut ? Loading : Playing, std::memory_order_release);
+        previous_   = out[2 * (frames - 1)];
+        was_active_ = active;
+        if(changed)
+            playing_.store(side, std::memory_order_release);
     }
 };
 } // namespace t3k_pedal
