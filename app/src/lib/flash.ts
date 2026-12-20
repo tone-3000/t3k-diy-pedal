@@ -9,6 +9,7 @@ import type { Model, Tone } from '../types';
 
 // A chain block: a tone with its selectable models and the active one.
 export interface Block {
+  local?: boolean;
   tone: Tone;
   models: Model[];
   model: Model;
@@ -24,7 +25,7 @@ export interface NamBlock extends Block {
 export interface Preset {
   nam: NamBlock | null;
   nam2: NamBlock | null;
-  ir: Block | null;
+  ir: (Block & { samples?: number[] }) | null;
 }
 export type BlockKind = 'nam' | 'nam2' | 'ir';
 export type NamKind = 'nam' | 'nam2';
@@ -71,7 +72,8 @@ export async function buildBankImage(
     }
     const namb = convertNamToNamb(p.nam!.namJson).data;
     const namb2 = p.nam2 ? convertNamToNamb(p.nam2.namJson).data : null;
-    const ir = p.ir ? processIr(await decodeWavChannel0At48k(await fetchFile(p.ir.model.model_url)), 48000) : null;
+    const ir = !p.ir ? null : p.ir.samples ? Float32Array.from(p.ir.samples)
+      : processIr(await decodeWavChannel0At48k(await fetchFile(p.ir.model.model_url)), 48000);
     entries.push({
       name: p.nam!.model.name,
       namb,

@@ -27,7 +27,7 @@ needs no toolchain.
    rotary points at and lights the LED above it.
 
 Preset state is kept in `localStorage`, so coming back in the same browser picks up
-where you left off (the `.nam` files are re-downloaded and re-validated on return).
+where you left off (catalog `.nam` files are downloaded and validated again on return).
 **Sync from pedal** rebuilds the presets from whatever is on a plugged-in pedal: the
 bank stores each block's TONE3000 model id, and the app asks the firmware for the
 bank directory over Web Serial (`'B'` command), then resolves each id back to its
@@ -35,6 +35,62 @@ tone (Get Model → Get Tone → List Models). Blocks that can't be linked (bank
 from local files without ids, or tones no longer accessible) are left empty, with a
 note in the banner. Older firmware without the `'B'` command times out with a message
 to update.
+
+## Rig to Pedal
+
+Select a preset and choose **Rig to Pedal**. Open a desktop `.t3kpreset`, a
+`.mix.json` saved by Mix, or one `.nam` file. The app reads the files locally.
+There is no model lookup, training or USB transfer during import.
+
+1. **Check the chain.** The app plays a short phrase through the source and
+   each two-slot option that keeps the original order. Slot 1 needs an A2-Lite
+   capture. Slot 2 takes another Lite capture or a cabinet IR. A single NAM
+   leaves slot 2 empty. For drive → amp → cab, try **2 → 3** to keep the amp
+   and cab, or **1 → 2** if you already use a cabinet. The list identifies each
+   omitted block and each Full capture that will run at Lite size.
+2. **Listen.** Compare **A · Source** with **B · Pedal**. The app renders four
+   synthetic notes at 48 kHz and matches their overall RMS levels. **Closest**
+   marks the lowest mean absolute difference in band levels across eight broad
+   frequency bands and the four notes. This score depends on that phrase.
+   Listen to the alternatives before choosing one.
+3. **Try one slot.** If you have trained an A2-Lite model of the whole rig,
+   choose **Compare a distilled .nam instead**. This compares the one-block
+   model to the original chain and keeps the second slot free. Use **Return to
+   two slots** to go back. You can also import that model directly.
+4. **Review and confirm.** **Use in preset** shows exactly which local preset
+   will change. **Confirm** replaces both slots in that preset. Canceling leaves
+   the bank alone. **Flash to pedal** remains a separate USB operation that
+   writes all four presets.
+
+### What carries over
+
+The desktop reader accepts v1 and v2 single-chain presets with one to four
+active blocks starting with a NAM. It reads embedded active models only.
+Bypassed blocks are skipped. Save a static capture before exporting Dynamic
+Amp, and remove active plug-ins or split routing first. A includes desktop
+input level, block gains, normalization and mix. Desktop EQ, gate, pitch,
+stereo processing and device calibration are outside the comparison. Mix v1
+uses the original files without monitor trim.
+
+B uses the default pedal calibration (+2.2 dBu), calibrated NAM hand-off when
+available, and final loudness normalization when the model provides it.
+Cabinets use the left channel at 48 kHz, minimum phase and up to 4,096 taps.
+The Web Audio preview approximates the signal path. It does not measure a
+physical pedal or include its analog stages.
+
+Each active capture needs a compatible 48 kHz A2-Lite network with 1,871
+weights, either standalone or inside an A2 container. Each model or WAV can
+be up to 4 MiB. The file limit is 32 MiB and cab IRs may be up to two seconds.
+The browser remembers local Lite models and processed IRs when storage is
+available. Keep your original files. The bank stores zero catalog IDs for
+local imports, so **Sync from pedal** cannot restore them and asks before
+replacing a local bank that contains them.
+
+Run `npm run test:rig` on Node 22.6 or newer for synthetic fixture tests.
+For a listening check, import the desktop factory preset **Ampeg Bass Drive**,
+audition all three pairs, cancel, then repeat and confirm **2 → 3**. Reload
+and check that the amp and IR remain. Try **Dual Orange Merge** and verify
+that the app refuses the parallel rig without changing the preset.
 
 ## Requirements
 

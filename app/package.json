@@ -7,6 +7,7 @@
     "dev": "vite",
     "firmware": "node scripts/fetch-firmware.mjs",
     "build": "tsc -b && vite build",
+    "test:rig": "node --experimental-strip-types --test scripts/rig.test.mjs",
     "preview": "vite preview"
   },
   "dependencies": {
