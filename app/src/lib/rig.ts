@@ -45,12 +45,32 @@ function desktop(bytes: Uint8Array, warnings: string[]): Source[] {
   const input = Number(params?.find(t => t.fields.id === 'inputLevel')?.fields.value ?? 0.5);
   warnings.push('A includes the active models, gain and mix. B uses pedal levels and fully wet blocks. Desktop EQ, gate, pitch and stereo processing are excluded from both.');
   const sources: Source[] = [];
+  let levelDb = (input - 0.5) * 48;
+  let hasDryTrim = false;
   for (const { tag, fields, children } of lane.children) {
     if (tag !== 'ChainBlock') throw new Error('Unknown block in the desktop chain.');
-    if (fields.enabled === false || fields.mix === 0) continue;
+    if (fields.enabled === false) continue;
     const type = fields.type;
     if (type === 'insert' && !fields.effectType) continue;
     if (type !== 'nam' && type !== 'ir') throw new Error('Remove effects and plug-ins or import a distilled A2-Lite model.');
+    const post = Number(fields.outputGain ?? 0.5);
+    const mix = Number(fields.mix ?? 1);
+    if (![post, mix].every(n => n >= 0 && n <= 1)) throw new Error('Invalid desktop output or mix.');
+    // processLane takes its dry copy before Input, then applies Output to
+    // both paths. Carry a dry block's trim to the next split without using
+    // a slot. A trailing trim cancels when matching the two audition levels.
+    if (mix === 0) {
+      levelDb += (post - 0.5) * 48;
+      hasDryTrim ||= post !== 0.5;
+      continue;
+    }
+    if (Math.abs(levelDb) > 120) throw new Error('Reduce the desktop input or dry block levels before comparing.');
+    // The browser uses in-band normalization. Desktop uses unit energy and
+    // a cab pad. This constant difference cancels only for a fully wet IR
+    // at the end, before the final RMS match.
+    if (type === 'ir' && mix !== 1) throw new Error('Set the desktop cabinet IR to 100% wet before comparing.');
+    if (sources[sources.length - 1]?.type === 'ir')
+      throw new Error('Place the desktop cabinet IR last before comparing.');
     if (children.some(t => t.tag === 'DynamicAmp')) throw new Error('Choose one static capture for Dynamic Amp before exporting.');
     const cache = children.find(t => t.tag === 'ModelCache');
     const data = cache?.children.find(t => t.tag === 'CachedModel' && t.fields.modelId === fields.activeModelId)?.fields.data;
@@ -58,17 +78,17 @@ function desktop(bytes: Uint8Array, warnings: string[]): Source[] {
     const name = typeof title === 'string' && title ? title.slice(0, 128) : type.toUpperCase() + ' ' + (sources.length + 1);
     if (!(data instanceof Uint8Array)) throw new Error('Missing audio for ' + name + '. Load it and save the preset again.');
     const pre = Number(fields.inputGain ?? 0.5);
-    const post = Number(fields.outputGain ?? 0.5);
-    const mix = Number(fields.mix ?? 1);
     const slim = Number(fields.slimSize ?? 0);
-    if (![pre, post, input, mix, slim].every(n => n >= 0 && n <= 1)) throw new Error('Invalid level in ' + name);
+    if (![pre, input, slim].every(n => n >= 0 && n <= 1)) throw new Error('Invalid level in ' + name);
     const controls = {
-      level: sources.length ? 1 : 10 ** ((input - 0.5) * 48 / 20),
+      level: 10 ** (levelDb / 20),
       input: 10 ** ((pre - 0.5) * 48 / 20),
       output: 10 ** ((post - 0.5) * 48 / 20), mix,
     };
     sources.push({ type, name, bytes: data, slim, normalize: fields.normalize !== false, controls });
+    levelDb = 0;
   }
+  if (hasDryTrim) warnings.push('A includes Output from blocks at 0% Mix. Those trims do not transfer to B.');
   return sources;
 }
 

@@ -68,7 +68,10 @@ The desktop reader accepts v1 and v2 single-chain presets with one to four
 active blocks starting with a NAM. It reads embedded active models only.
 Bypassed blocks are skipped. Save a static capture before exporting Dynamic
 Amp, and remove active plug-ins or split routing first. A includes desktop
-input level, block gains, normalization and mix. Desktop EQ, gate, pitch,
+input level, block gains, normalization and mix. Output trim from a block at
+0% Mix still drives the next stage in A. It takes no pedal slot. A desktop
+cab IR must be the last active stage and 100% wet so the difference between
+desktop and browser IR levels cancels during volume matching. Desktop EQ, gate, pitch,
 stereo processing and device calibration are outside the comparison. Mix v1
 uses the original files without monitor trim.
 

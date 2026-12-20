@@ -22,23 +22,30 @@ const cstr = s => Buffer.from(s + '\0');
 const count = n => !n ? Buffer.of(0) : n < 256 ? Buffer.of(1, n) : Buffer.of(2, n & 255, n >> 8);
 function tree(tag, fields, children = []) {
   const values = Object.entries(fields).flatMap(([key, value]) => {
-    const data = typeof value === 'string' ? Buffer.concat([Buffer.of(5), cstr(value)])
+    const data = typeof value === 'number' && !Number.isInteger(value) ? Buffer.alloc(9)
+      : typeof value === 'string' ? Buffer.concat([Buffer.of(5), cstr(value)])
       : typeof value === 'boolean' ? Buffer.of(value ? 2 : 3)
       : typeof value === 'number' ? Buffer.of(1, value, 0, 0, 0)
       : Buffer.concat([Buffer.of(8), value]);
+    if (typeof value === 'number' && !Number.isInteger(value)) {
+      data[0] = 4;
+      data.writeDoubleLE(value, 1);
+    }
     return [cstr(key), count(data.length), data];
   });
   return Buffer.concat([cstr(tag), count(Object.keys(fields).length), ...values, count(children.length), ...children]);
 }
 
-function desktop({ stereoEnabled = false, v2 = true, activeModelId = 7, effect = false } = {}) {
+function desktop({ stereoEnabled = false, v2 = true, activeModelId = 7, effect = false, before = [], after = [] } = {}) {
   const cache = tree('ModelCache', {}, [
     tree('CachedModel', { modelId: 6, data: Buffer.from('unused invalid model') }),
     tree('CachedModel', { modelId: 7, data: Buffer.from(JSON.stringify(model())) }),
   ]);
   const lane = tree('ChainBlocks', {}, [
     tree('ChainBlock', { type: 'nam', enabled: false }),
+    ...before.map(fields => tree('ChainBlock', { activeModelId, ...fields }, [cache])),
     tree('ChainBlock', { type: 'nam', enabled: true, activeModelId, toneJson: '{"title":"Lead","url":"https://invalid.invalid/"}' }, [cache]),
+    ...after.map(fields => tree('ChainBlock', { activeModelId, ...fields }, [cache])),
     tree('ChainBlock', effect ? { type: 'insert', effectType: 'vst3' } : { type: 'insert' }),
   ]);
   const body = tree('T3KPreset', { schemaVersion: 1 }, [tree('ChainSnapshot', { stereoEnabled }, [lane])]);
@@ -68,6 +75,45 @@ test('Stereo, missing model data, active effects and truncation fail explicitly'
   const preset = desktop();
   for (const n of [1, 4, 8, 24, 120, preset.size - 1])
     await assert.rejects(readRig(new File([preset.slice(0, n)], preset.name)), /Invalid or incomplete/);
+});
+
+test('Zero mix still drives the next NAM through Output, unlike a bypassed block', async () => {
+  const boost = { type: 'nam', mix: 0, inputGain: 0, outputGain: 0.75 };
+  const { stages } = await readRig(desktop({ before: [boost, { ...boost, enabled: false }] }));
+  assert.equal(stages.length, 1);
+  assert.equal(stages[0].controls.level, 10 ** (12 / 20));
+  const pair = await readRig(desktop({ after: [boost, { type: 'nam', mix: 0.25 }] }));
+  assert.equal(pair.stages.length, 2);
+  assert.equal(pair.stages[1].controls.level, 10 ** (12 / 20));
+  assert.equal(pair.stages[1].controls.mix, 0.25);
+});
+
+test('Desktop cab gain must cancel in the level match before a rig can be compared', async () => {
+  await assert.rejects(readRig(desktop({ after: [{ type: 'ir', mix: 0.25 }] })), /100% wet/);
+  await assert.rejects(readRig(desktop({ after: [{ type: 'ir' }, { type: 'nam' }] })), /last/);
+});
+
+test('Container rates must agree and all thresholds must increase, including unselected tiers', async () => {
+  const container = {
+    architecture: 'SlimmableContainer', sample_rate: 48000,
+    config: { submodels: [{ max_value: 0.5, model: model() }, { max_value: 1, model: model(8) }] },
+  };
+  for (const change of [
+    m => m.sample_rate = 44100,
+    m => m.config.submodels[1].model.sample_rate = 44100,
+    m => m.config.submodels[1].max_value = 0.25,
+    m => m.config.submodels[1].max_value = 0.5,
+    m => m.config.submodels[1].max_value = 0.99,
+    m => m.config.submodels[0].max_value = null,
+  ]) {
+    const invalid = structuredClone(container);
+    change(invalid);
+    await assert.rejects(readRig(file(invalid)), /sample rate|max_value/);
+    assert.throws(() => convertNamToNamb(invalid), /sample rate|max_value/);
+  }
+  delete container.config.submodels[0].model.sample_rate;
+  container.config.submodels[1].max_value = 1.01;
+  assert.equal((await readRig(file(container))).stages[0].lite.sample_rate, 48000);
 });
 
 test('A2 comparison keeps Full locally but writes Lite only and uses the container calibration', async () => {
