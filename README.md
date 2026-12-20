@@ -78,7 +78,7 @@ Off-board wiring is fourteen wires (jacks, DC, footswitch, rotary); pads are lab
 | GATE | Noise gate threshold, −80 to −30 dBFS. Fully counter-clockwise disables the gate. |
 | OUTPUT | Output level, 0 to 1×. |
 | LOW, MID, HIGH | Three-band EQ, same curves as the plugin: low ±20 dB, mid ±15 dB, high ±10 dB. Noon is flat. |
-| Rotary selector | Selects preset 1 to 4. The LED at the selected position lights. |
+| Rotary selector | Selects preset 1 to 4. The LED follows the loaded sound. An empty slot plays dry. |
 | Input trimmer (RV7, internal) | Analog attenuator ahead of the converter. Fully up is unity (the calibrated position, see below); back it off for hot pickups or a boost in front. |
 | USB-C | Companion app connection for presets and firmware. |
 
@@ -191,6 +191,21 @@ command over USB serial and the pedal reboots into the bootloader by itself. The
 --port` use the same trigger.
 
 ## Loading presets
+
+### Switching while playing
+
+Turn the selector while playing. The current preset keeps playing while the pedal checks the new files,
+measures cabinet gain and warms any free NAM engine. The last block of the old sound fades out and the
+first block of the new sound fades in. Each fade takes 1 ms at 48 kHz. A switch can include a quiet gap
+if both engines were in use or the new sound needs both. The footswitch still passes your input through
+when bypassed.
+
+An unassigned position deliberately plays the clean input. A damaged capture or invalid cabinet instead
+leaves the previous slot and LED selected. Turn away and back to retry. If the pedal boots without a
+valid preset it passes the input through. See [the switching checks](docs/preset-switching.md) for the
+test procedure and hardware limits.
+
+### Updating the bank
 
 Presets live in a separate QSPI flash region at `0x90600000`, independent of the firmware: reflash the bank to
 change tones, never the firmware.

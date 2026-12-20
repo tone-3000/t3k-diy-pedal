@@ -24,6 +24,9 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Test preset switching on the host
+        run: make test-switch
+
       - name: Install arm-none-eabi-gcc
         run: |
           sudo apt-get update

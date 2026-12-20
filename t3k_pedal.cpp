@@ -46,11 +46,7 @@
 #include <cmath>
 #include <cstring>
 
-extern "C"
-{
-#include "nam_a2lite.h"
-}
-#include "namb_reader.h"
+#include "preset_switch.h"
 
 #include "daisyconvol/daisyconvol.h"
 #include "daisyconvol_daisy/seed.h"
@@ -103,29 +99,8 @@ static constexpr uint32_t MODEL_BANK_VERSION = 2;
 // app; longer IRs in the bank are truncated at load.
 static constexpr uint32_t kMaxIrLen = 4096;
 
-struct ModelBankHeader
-{
-    uint32_t magic;
-    uint32_t version;
-    uint32_t num_presets;
-    uint32_t reserved[13];
-};
-static_assert(sizeof(ModelBankHeader) == 64,
-              "ModelBankHeader must be 64 bytes");
-
-struct PresetEntry
-{
-    char     name[32];
-    uint32_t nam_offset;     // block 1 .namb offset from bank start
-    uint32_t nam_size;       // block 1 .namb size in bytes (0 = empty preset)
-    uint32_t nam2_offset;    // block 2 .namb offset (0 = no second NAM)
-    uint32_t nam2_size;      // block 2 .namb size in bytes
-    uint32_t ir_offset;       // block 2 IR float32 data offset (0 = no IR)
-    uint32_t ir_num_samples;  // block 2 IR length in float32 samples
-    uint32_t nam_model_id;    // TONE3000 model id, block 1 (0 = unknown)
-    uint32_t block2_model_id; // TONE3000 model id, block 2 (0 = unknown)
-};
-static_assert(sizeof(PresetEntry) == 64, "PresetEntry must be 64 bytes");
+// The last writable QSPI byte is 0x907bffff. Match the app's bank limit.
+static constexpr uint32_t kBankBytes = 0x1c0000;
 
 // ── Hardware objects ──────────────────────────────────────────────────────
 
@@ -176,7 +151,7 @@ static void OnUsbReceive(uint8_t* buf, uint32_t* len)
 
 static volatile float gain          = 1.0f;
 static volatile float volume        = 1.0f;
-static volatile bool  effect_active = true;
+static std::atomic<bool> effect_active{true};
 
 // A2-Lite engine memory for the two NAM blocks, placed as the engine's README
 // recommends: captures and instances (head buffer, scratch, layer
@@ -194,6 +169,8 @@ static volatile float                nam_pre_gain[kNumNamBlocks]  = {1.0f, 1.0f}
 static volatile float                nam_post_gain[kNumNamBlocks] = {1.0f, 1.0f};
 static volatile bool                 nam2_loaded  = false; // block 2 is a NAM capture
 static volatile bool                 model_loaded = false;
+static int                           first_nam    = 0;
+static PresetSwitch                  preset_switch;
 
 static constexpr size_t kMaxBlockSize = NAM_A2LITE_MAX_BUFFER_SIZE;
 static NAM_DTCM float   mono_in[kMaxBlockSize];
@@ -395,7 +372,7 @@ static float NormalizeDb(const CaptureMeta& m)
 }
 
 // Compute every NAM block's pre/post gain for the loaded preset. Called from
-// LoadPreset once both blocks are known, before audio resumes.
+// InstallPreset once both blocks are known, before audio resumes.
 //
 // Post-model gain is calibrated hand-off OR normalization, never both (as
 // in the plugin): the hand-off applies only to a NAM feeding another NAM
@@ -493,166 +470,99 @@ static float IrGain(const float* taps, uint32_t n, float sample_rate)
 
 // ── Model loading ─────────────────────────────────────────────────────────
 
-// Validate a .namb capture in place and load it into NAM block `slot`: parse
-// the container (zero-copy: weights point into XIP QSPI), check its CRC,
-// confirm it is an A2-Lite capture, pack the weights, and bind + clear the
-// instance.  Nothing is written into the engine unless every check passes.
-// Does not prewarm.  Must not run while the audio callback is processing:
-// callers clear model_loaded first.
-static bool LoadCapture(int slot, const uint8_t* data, uint32_t size)
+// The bank is read-only until the next DFU reboot. Prepare everything
+// possible before asking the ISR to fade, including the IR's 64-point DFT.
+// There are still just two NAM engines and one convolver on the board.
+struct PendingPreset
 {
-    namb_model_t  m;
-    namb_status_t st = namb_parse(data, size, &m);
-    if(st == NAMB_OK)
-        st = namb_verify_crc(data, size);
-    if(st == NAMB_OK)
-        st = namb_check_a2lite(&m);
-    if(st != NAMB_OK)
-    {
-        LOG("  namb: %s (not an A2-Lite .namb?)", namb_status_str(st));
-        return false;
-    }
-    LOG("  weights: count=%lu  channels=%u  layers=%u",
-        (unsigned long)m.weight_count,
-        (unsigned)m.channels,
-        (unsigned)m.num_layers);
+    int         index;
+    PresetPlan  plan;
+    CaptureMeta meta[2];
+    float       ir_gain;
+    bool        ir_staged;
+};
+static PendingPreset pending;
 
-    if(nam_a2lite_load_weights(&nam_weights[slot], m.weights, (int)m.weight_count) != 0)
-    {
-        LOG("  nam_a2lite_load_weights failed (weight count mismatch)");
-        return false;
-    }
-    nam_a2lite_init(&nam_inst[slot], &nam_weights[slot], &nam_state[slot]);
-    nam_meta[slot] = ReadCaptureMeta(data, size);
-    LOG("  meta: loudness %s%.1f dB  in %s%.1f dBu  out %s%.1f dBu",
-        nam_meta[slot].has_loudness ? "" : "(none) ",
-        nam_meta[slot].loudness,
-        nam_meta[slot].has_input ? "" : "(none) ",
-        nam_meta[slot].input_dbu,
-        nam_meta[slot].has_output ? "" : "(none) ",
-        nam_meta[slot].output_dbu);
-    return true;
-}
-
-// Load a cabinet IR from the bank into the convolver (computes its partition
-// spectra and clears the engine's delay lines). Audio must not be calling
-// IrProcess meanwhile: LoadPreset runs with the chain bypassed.
-static bool LoadIr(uint32_t ir_offset, uint32_t ir_num_samples)
+static bool PreparePreset(int idx)
 {
-    uint32_t taps = ir_num_samples;
-    if(taps > kMaxIrLen)
-    {
-        LOG("  IR: %lu taps truncated to %lu",
-            (unsigned long)taps,
-            (unsigned long)kMaxIrLen);
-        taps = kMaxIrLen;
-    }
-
-    // IR float32 data sits directly in XIP QSPI (4-byte aligned by packer).
-    const float* ir_src
-        = reinterpret_cast<const float*>(MODEL_BANK_ADDR + ir_offset);
-
-    if(!conv_ready || !conv.SetIR(ir_src, taps))
-    {
-        LOG("  IR: rejected (convolver not ready, or non-finite samples)");
-        return false;
-    }
-    g_ir_gain = IrGain(ir_src, taps, hw.AudioSampleRate());
-    LOG("  IR: %lu taps (%.1f ms)", (unsigned long)taps, (float)taps / 48.0f);
-    return true;
-}
-
-// Load the preset at the given index from the QSPI bank.
-// Returns true on success; on failure the audio callback stays in bypass.
-static bool LoadPreset(uint32_t idx)
-{
-    const ModelBankHeader* bank
-        = reinterpret_cast<const ModelBankHeader*>(MODEL_BANK_ADDR);
-
+    const auto* base = reinterpret_cast<const uint8_t*>(MODEL_BANK_ADDR);
+    const auto* bank = reinterpret_cast<const ModelBankHeader*>(base);
     if(bank->magic != MODEL_BANK_MAGIC)
     {
-        LOG("  no preset bank at 0x%08lX (magic=0x%08lX)",
-            (unsigned long)MODEL_BANK_ADDR,
-            (unsigned long)bank->magic);
+        LOG("  no preset bank at 0x%08lX", (unsigned long)MODEL_BANK_ADDR);
         return false;
     }
     if(bank->version != MODEL_BANK_VERSION)
     {
         LOG("  bank version %lu, firmware needs %lu: reflash the presets",
-            (unsigned long)bank->version,
-            (unsigned long)MODEL_BANK_VERSION);
+            (unsigned long)bank->version, (unsigned long)MODEL_BANK_VERSION);
         return false;
     }
-    if(bank->num_presets == 0)
+    if((uint32_t)idx >= bank->num_presets)
     {
-        LOG("  preset bank is empty");
+        LOG("  preset bank is empty or slot is out of range");
         return false;
     }
 
-    if(idx >= bank->num_presets)
-        idx = 0;
-
-    const PresetEntry* entries = reinterpret_cast<const PresetEntry*>(
-        reinterpret_cast<const uint8_t*>(bank) + sizeof(ModelBankHeader));
-    const PresetEntry& e = entries[idx];
-
-    // Bank data in QSPI is 4-byte aligned: MODEL_BANK_ADDR is aligned, the
-    // header and entries are multiples of 4 bytes, and the packer pads blobs
-    // to 4-byte boundaries.
-    const uint8_t* base = reinterpret_cast<const uint8_t*>(MODEL_BANK_ADDR);
-
-    LOG("  preset %lu/%lu: \"%s\"",
-        (unsigned long)(idx + 1),
-        (unsigned long)bank->num_presets,
-        e.name);
-
-    // The companion app always writes 4 entries (one per rotary position)
-    // and marks unassigned presets with a zero-size block 1. Treat those as
-    // "no model": the caller leaves model_loaded=false and audio passes through.
-    if(e.nam_size == 0)
+    const auto* entries = reinterpret_cast<const PresetEntry*>(base + sizeof(*bank));
+    const auto& e       = entries[idx];
+    auto&       plan    = pending.plan;
+    LOG("Preparing preset %d: \"%.32s\"", idx + 1, e.name);
+    if(!plan.Read(base, kBankBytes, bank->num_presets, e, kMaxIrLen))
     {
+        if(plan.status != NAMB_OK)
+            LOG("  namb: %s", namb_status_str(plan.status));
+        else
+            LOG("  invalid bank entry or non-finite data");
+        return false;
+    }
+    if(plan.count == 0)
         LOG("  preset is empty (no model assigned)");
-        return false;
-    }
 
-    // ── Block 1: NAM ──────────────────────────────────────────────────────
-    LOG("  NAM: %lu bytes", (unsigned long)e.nam_size);
-    if(!LoadCapture(0, base + e.nam_offset, e.nam_size))
-        return false;
-
-    // ── Block 2: NAM or cabinet IR ────────────────────────────────────────
-    // Clear both regardless of what the new preset carries.
-    nam2_loaded = false;
-    g_ir_loaded = false;
-
-    if(e.nam2_size != 0)
+    pending.index     = idx;
+    pending.ir_staged = false;
+    if(plan.ir)
     {
-        LOG("  NAM 2: %lu bytes", (unsigned long)e.nam2_size);
-        if(!LoadCapture(1, base + e.nam2_offset, e.nam2_size))
+        if(!conv_ready)
             return false;
-        nam2_loaded = true;
-    }
-    else if(e.ir_offset != 0 && e.ir_num_samples > 0)
-    {
-        if(!LoadIr(e.ir_offset, e.ir_num_samples))
-            return false;
-        g_ir_loaded = true;
-    }
-    else
-    {
-        LOG("  block 2: none");
+        pending.ir_gain = IrGain(plan.ir, plan.taps, hw.AudioSampleRate());
+        if(!g_ir_loaded)
+        {
+            if(!conv.SetIR(plan.ir, plan.taps))
+                return false;
+            pending.ir_staged = true;
+        }
     }
 
-    StageChain();
+    for(int i = 0; i < plan.count; ++i)
+        pending.meta[i] = ReadCaptureMeta(plan.data[i], i ? e.nam2_size : e.nam_size);
 
-    LOG("  prewarming (%d samples)...", NAM_A2LITE_PREWARM_SAMPLES);
-#ifdef LOGGING
-    uint32_t t0 = System::GetNow();
-#endif
-    nam_a2lite_prewarm(&nam_inst[0]);
-    if(nam2_loaded)
-        nam_a2lite_prewarm(&nam_inst[1]);
-    LOG("  preset ready (%lu ms)", (unsigned long)(System::GetNow() - t0));
+    const int playing = !model_loaded ? 0 : (nam2_loaded ? 2 : 1);
+    return plan.Warm(playing, first_nam, nam_weights, nam_inst, nam_state);
+}
+
+// Called at boot or after the ISR acknowledges FadeOut. SetIR rejects bad
+// input before writing. Warm only packs previously validated A2-Lite weights.
+static bool InstallPreset()
+{
+    auto& plan = pending.plan;
+    if(plan.ir && !pending.ir_staged && !conv.SetIR(plan.ir, plan.taps))
+        return false;
+    if(!plan.Warm(0, 0, nam_weights, nam_inst, nam_state))
+        return false;
+
+    first_nam    = plan.first;
+    model_loaded = plan.count != 0;
+    nam2_loaded  = plan.count == 2;
+    g_ir_loaded  = plan.ir != nullptr;
+    if(g_ir_loaded)
+        g_ir_gain = pending.ir_gain;
+    if(model_loaded)
+    {
+        for(int i = 0; i < plan.count; ++i)
+            nam_meta[i] = pending.meta[i];
+        StageChain();
+    }
     return true;
 }
 
@@ -731,15 +641,38 @@ static void PrintBankDirectory()
     hw.PrintLine("T3K-BANK-END");
 }
 
-static void SwitchToPreset(int idx)
+// Always service the handoff, even between detents. A bad bank entry
+// keeps the last playable slot and LED. Retry only after rotating away.
+static void ServicePresetSwitch(int selected)
 {
-    model_loaded = false; // audio falls through to bypass while we reload
-    System::Delay(3);     // let an in-flight callback finish with the engine
-    LOG("Switching to preset %d", idx + 1);
-    model_loaded = LoadPreset((uint32_t)idx);
-    LOG("Preset load: %s", model_loaded ? "OK" : "FAILED");
-    current_preset = idx;
-    UpdatePresetLeds(current_preset);
+    static int last_selection = current_preset;
+    if(preset_switch.CanInstall())
+    {
+#ifdef LOGGING
+        const int staged = pending.plan.warmed;
+        const uint32_t start = System::GetNow();
+#endif
+        const bool ok = InstallPreset();
+        preset_switch.Publish();
+        if(ok)
+        {
+            current_preset = pending.index;
+            UpdatePresetLeds(current_preset);
+        }
+        LOG("Preset %d: %s, %d NAM staged, install %lu ms",
+            pending.index + 1, ok ? "ready" : "failed", staged,
+            (unsigned long)(System::GetNow() - start));
+        return;
+    }
+    if(!preset_switch.Ready() || selected < 0 || selected == last_selection)
+        return;
+    last_selection = selected;
+    if(selected == current_preset || (uint32_t)selected >= GetBankNumPresets())
+        return;
+    if(PreparePreset(selected))
+        preset_switch.Request();
+    else
+        LOG("Rejected preset %d, keeping preset %d", selected + 1, current_preset + 1);
 }
 
 // Reads the 4 rotary switch position pins. Exactly one should read
@@ -797,7 +730,7 @@ static inline void NamBlock(int slot, float* in, float* out, size_t num_frames)
     if(pre != 1.0f)
         for(size_t i = 0; i < num_frames; i++)
             in[i] *= pre;
-    nam_a2lite_process(&nam_inst[slot],
+    nam_a2lite_process(&nam_inst[first_nam ^ slot],
                        (const float* const*)&in,
                        &out,
                        (int)num_frames);
@@ -839,15 +772,11 @@ static volatile uint32_t  cb_cycles          = 0; // last block
 static volatile uint32_t  cb_max_cycles      = 0;
 static volatile uint32_t  cb_overruns        = 0;
 
-static void AudioCallback(AudioHandle::InterleavingInputBuffer  in,
-                          AudioHandle::InterleavingOutputBuffer out,
-                          size_t                                size)
+static inline void RenderAudio(const float* in, float* out, size_t num_frames, bool active)
 {
-    const uint32_t cyc0 = DWT->CYCCNT;
-    cb_count++;
-    size_t num_frames = size / 2;
-
-    if(model_loaded && effect_active)
+    // During a handoff, explicit bypass may render here but must never
+    // read model_loaded or any other state being installed by main.
+    if(active && model_loaded)
     {
         for(size_t i = 0; i < num_frames; i++)
         {
@@ -882,6 +811,16 @@ static void AudioCallback(AudioHandle::InterleavingInputBuffer  in,
             out[i * 2 + 1] = s;
         }
     }
+}
+
+static void AudioCallback(AudioHandle::InterleavingInputBuffer  in,
+                          AudioHandle::InterleavingOutputBuffer out,
+                          size_t                                size)
+{
+    const uint32_t cyc0 = DWT->CYCCNT;
+    cb_count++;
+    preset_switch.Process(effect_active.load(std::memory_order_relaxed), out, size / 2,
+                          [=](bool active) { RenderAudio(in, out, size / 2, active); });
 
     const uint32_t elapsed = DWT->CYCCNT - cyc0;
     cb_cycles              = elapsed;
@@ -997,13 +936,13 @@ int main(void)
         System::Delay(1);
     }
     int boot_preset = ReadRotaryPreset();
-    if(boot_preset < 0)
+    if(boot_preset < 0 || (uint32_t)boot_preset >= GetBankNumPresets())
         boot_preset = 0;
     current_preset = boot_preset;
 
     LOG("Loading preset from bank at 0x%08lX", (unsigned long)MODEL_BANK_ADDR);
-    model_loaded = LoadPreset((uint32_t)current_preset);
-    LOG("Preset load: %s", model_loaded ? "OK" : "FAILED");
+    if(!PreparePreset(current_preset) || !InstallPreset())
+        LOG("No valid preset at boot, passing input through");
     UpdatePresetLeds(current_preset);
 
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
@@ -1132,13 +1071,7 @@ int main(void)
         if(footswitch.FallingEdge())
             ToggleBypass();
 
-        // Rotary preset select: switch only on an unambiguous single-position
-        // reading that differs from the current preset, and only if that
-        // position actually exists in the bank.
-        int rotary_preset = ReadRotaryPreset();
-        if(rotary_preset >= 0 && rotary_preset != current_preset
-           && (uint32_t)rotary_preset < GetBankNumPresets())
-            SwitchToPreset(rotary_preset);
+        ServicePresetSwitch(ReadRotaryPreset());
 
         uint32_t now = System::GetNow();
 
