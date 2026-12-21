@@ -78,7 +78,7 @@ Off-board wiring is fourteen wires (jacks, DC, footswitch, rotary); pads are lab
 | GATE | Noise gate threshold, −80 to −30 dBFS. Fully counter-clockwise disables the gate. |
 | OUTPUT | Output level, 0 to 1×. |
 | LOW, MID, HIGH | Three-band EQ, same curves as the plugin: low ±20 dB, mid ±15 dB, high ±10 dB. Noon is flat. |
-| Rotary selector | Selects preset 1 to 4. The LED at the selected position lights. |
+| Rotary selector | Selects preset 1 to 4. The LED follows the loaded sound. An empty slot plays dry. |
 | Input trimmer (RV7, internal) | Analog attenuator ahead of the converter. Fully up is unity (the calibrated position, see below); back it off for hot pickups or a boost in front. |
 | USB-C | Companion app connection for presets and firmware. |
 
@@ -122,8 +122,9 @@ flashes.
 
 ## Performance
 
-Measured on the Daisy Seed3 at 480 MHz with a 48-frame block (1 ms deadline), whole audio callback including gate
-and EQ, zero overruns:
+The original steady-state measurements on a 480 MHz Daisy Seed3 used a 48-frame block (1 ms deadline)
+and included the gate and EQ. Those runs had zero overruns. They did not measure background preparation
+during a preset change.
 
 | Preset | CPU |
 | --- | --- |
@@ -191,6 +192,21 @@ command over USB serial and the pedal reboots into the bootloader by itself. The
 --port` use the same trigger.
 
 ## Loading presets
+
+### Switching while playing
+
+Turn the selector while playing. Your current preset keeps processing new notes while the pedal
+checks the next preset, prepares its cabinet and warms its captures. The preset LED follows the
+sound. Two-capture presets can take longer to prepare. The pedal switches on an audio block boundary
+and smooths the first 16 samples without inserting a mute or switching to clean guitar. Bypass
+continues to pass your input through.
+
+An unassigned position deliberately plays the clean input. A damaged capture or invalid cabinet instead
+leaves the previous slot and LED selected. Turn away and back to retry. If the pedal boots without a
+valid preset it passes the input through. See [the switching checks](docs/preset-switching.md) for the
+test procedure and hardware limits.
+
+### Updating the bank
 
 Presets live in a separate QSPI flash region at `0x90600000`, independent of the firmware: reflash the bank to
 change tones, never the firmware.

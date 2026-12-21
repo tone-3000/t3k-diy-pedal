@@ -113,6 +113,21 @@ clean-all: clean
 
 .PHONY: libdaisy clean-all
 
+# Exercise the exact preset plan and audio handoff on a host. The pinned
+# A2-Lite source selects its portable kernels outside Cortex-M7.
+HOST_CC  ?= cc
+HOST_CXX ?= c++
+HOST_SWITCH_FLAGS = -O2 -DNAM_A2LITE_MAX_BUFFER_SIZE=48 -I. -I$(A2LITE_DIR) -I$(NAMB_DIR)
+.PHONY: test-switch
+test-switch: | $(BUILD_DIR)
+	$(HOST_CC) $(HOST_SWITCH_FLAGS) -std=c11 -c $(A2LITE_DIR)/nam_a2lite.c -o $(BUILD_DIR)/host-nam.o
+	$(HOST_CC) $(HOST_SWITCH_FLAGS) -std=c11 -c $(NAMB_DIR)/namb_reader.c -o $(BUILD_DIR)/host-reader.o
+	$(HOST_CXX) $(HOST_SWITCH_FLAGS) -std=c++17 -Wall -Wextra -Werror -pthread -I$(DAISYCONVOL_DIR)/src \
+	    test/preset_switch.cpp $(DAISYCONVOL_DIR)/src/daisyconvol/conv_engine.cpp \
+	    $(DAISYCONVOL_DIR)/src/daisyconvol/fft_backend_ref.cpp $(BUILD_DIR)/host-nam.o \
+	    $(BUILD_DIR)/host-reader.o -o $(BUILD_DIR)/test-switch
+	$(BUILD_DIR)/test-switch
+
 # Override program-dfu to support automatic DFU trigger via the pedal's USB
 # CDC serial port.  The firmware responds to a 'D' byte by resetting into DFU
 # mode.  Requires pyserial (pip install pyserial).
