@@ -14,7 +14,7 @@ detent cancels unfinished work. An ambiguous position pauses the warmup.
 
 The pinned engine normally runs 6,347 silent frames in 133 calls. On a
 freshly reset capture, each settled layer receives a constant signal.
-One frame gives the value to fill the following layer’s entire history,
+One frame gives the value to fill the following layer's entire history,
 including its mirror. After 22 fills the last 15 silent frames prepare the
 output filter. This shortcut only applies to this A2-Lite layout. It does
 not skip samples of live input or change the weights. A faster warmup
