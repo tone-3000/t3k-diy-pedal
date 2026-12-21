@@ -68,7 +68,7 @@ struct PresetPlan
     uint32_t       taps    = 0;
     int            count   = 0;
     int            warmed  = 0;
-    int            samples = 0;
+    int            layer   = 0;
     namb_status_t  status  = NAMB_OK;
 
     // Firmware uses -ffast-math. Inspect bits so NaN/Inf checks survive it.
@@ -145,27 +145,57 @@ struct PresetPlan
         return true;
     }
 
-    // Same silence and block sizes as the pinned nam_a2lite_prewarm.
-    // Yield to the controls after each chunk so a newer selection can win.
+    // A freshly bound A2 Lite is feed-forward. At silence the first
+    // layer sees all zeros. Once a layer's input history is constant,
+    // a single frame gives its settled output for the next layer's ring.
+    // Yield between layers so a newer selection can still cancel the plan.
     bool WarmStep(nam_a2lite_t* inst)
     {
         if(warmed == count)
             return true;
+        auto& engine = inst[warmed];
+        auto& layers = engine.la0_layers;
         constexpr int block = NAM_A2LITE_MAX_BUFFER_SIZE;
-        const int remaining = NAM_A2LITE_PREWARM_SAMPLES - samples;
-        const int n = remaining < block ? remaining : block;
+        constexpr int depth = 23;
+        constexpr int head  = 15;
+        constexpr int width = 3;
+        // The pinned kernel has 23 residual layers plus a sentinel.
+        static_assert(NAM_A2LITE_API_VERSION == 2 && block == 48
+                      && NAM_A2LITE_PREWARM_SAMPLES == 6347
+                      && sizeof(layers) == (depth + 1) * sizeof(layers[0])
+                      && sizeof(engine.la0_hbuf) == width * (head + block) * sizeof(float),
+                      "Recheck silent history when changing the A2 Lite kernel.");
+
+        if(layer == 0)
+        {
+            // Finish on the same ring columns as the full silence pass.
+            constexpr int skip = NAM_A2LITE_PREWARM_SAMPLES - (depth - 1 + head);
+            for(int i = 0; i < depth; ++i)
+                layers[i].wp = skip % layers[i].cols;
+        }
         const float silence[block] = {};
         float scratch[block];
         const float* in = silence;
         float* out = scratch;
-        nam_a2lite_process(&inst[warmed], &in, &out, n);
-        samples += n;
-        if(samples == NAM_A2LITE_PREWARM_SAMPLES)
+        const bool last = layer == depth - 1;
+        nam_a2lite_process(&engine, &in, &out, last ? head : 1);
+        if(last)
         {
+            // The final 15 frames settle the convolution head.
             ++warmed;
-            samples = 0;
+            layer = 0;
+            return warmed == count;
         }
-        return warmed == count;
+
+        // Copy the most recent residual, including the wraparound mirror.
+        float* ring = layers[layer].out;
+        const auto& next = layers[++layer];
+        const int col = next.wp == 0 ? next.cols - 1 : next.wp - 1;
+        float settled[width];
+        memcpy(settled, ring + width * col, sizeof(settled));
+        for(int i = 0; i < next.cols + block; ++i)
+            memcpy(ring + width * i, settled, sizeof(settled));
+        return false;
     }
 };
 

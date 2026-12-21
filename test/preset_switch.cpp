@@ -227,6 +227,39 @@ void TestPlan()
     // and dual NAM -> IR in the same union. The reference FFT is single
     // threaded, so calls on the two banks are interleaved, never parallel.
     static Engines live[2]{}, reference{};
+    // Cancel with one layer left in the second capture. Rebinding the
+    // same storage must discard all partial state. Compare from sample 0,
+    // before handoff smoothing, including ring wraps and short buffers.
+    assert(read(p, pair));
+    live[0].Bind(p);
+    for(int i = 0; i < 45; ++i)
+        assert(!p.WarmStep(live[0].inst));
+    assert(p.warmed == 1 && p.layer == 22);
+    assert(read(p, pair));
+    live[0].Bind(p);
+    while(!p.WarmStep(live[0].inst)) {}
+    reference.Reference(p);
+    for(int i = 0; i < p.count; ++i)
+    {
+        auto& a = live[0].inst[i];
+        auto& b = reference.inst[i];
+        assert(memcmp(a.la0_hbuf, b.la0_hbuf, 45 * sizeof(float)) == 0);
+        for(int j = 0; j < 23; ++j)
+            assert(a.la0_layers[j].wp == b.la0_layers[j].wp);
+        for(int call = 0; call < 8 * (int)frames; ++call)
+        {
+            const int n = 1 + call % (int)frames;
+            float input[frames] = {}, early[frames], full[frames];
+            input[0] = call % 2 ? -0.25f : 0.125f;
+            const float* in = input;
+            float* x = early;
+            float* y = full;
+            nam_a2lite_process(&a, &in, &x, n);
+            nam_a2lite_process(&b, &in, &y, n);
+            assert(memcmp(early, full, n * sizeof(float)) == 0);
+        }
+    }
+
     const PresetEntry slots[] = {{}, one, pair, cab};
     for(unsigned side : {0u, 1u})
         for(const auto& old : slots)
@@ -262,8 +295,8 @@ void TestPlan()
                     compare(current, 0);
                     ++calls;
                 } while(!p.WarmStep(idle.inst));
-                constexpr int blocks = (NAM_A2LITE_PREWARM_SAMPLES + frames - 1) / frames;
-                assert(calls == std::max(1, p.count * blocks));
+                assert(calls == std::max(1, p.count * 23));
+                assert(p.WarmStep(idle.inst)); // polling twice must not advance the capture
 
                 reference.Reference(p);
                 handoff.Publish(side ^ 1u);

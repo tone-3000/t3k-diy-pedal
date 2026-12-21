@@ -8,10 +8,18 @@ slot intentionally plays the clean input.
 ## How the handoff works
 
 The main loop prepares the inactive chain. It checks the complete bank entry,
-sets up any cabinet, sets levels and warms each A2-Lite capture with the
-same 6,347 silent samples as the pinned engine. That takes 133 chunks per
-capture. The loop checks the controls between chunks. Moving to a different
+sets up any cabinet, sets levels and prepares each A2-Lite capture in 23
+steps. The loop checks the controls between steps. Moving to a different
 detent cancels unfinished work. An ambiguous position pauses the warmup.
+
+The pinned engine normally runs 6,347 silent frames in 133 calls. On a
+freshly reset capture, each settled layer receives a constant signal.
+One frame gives the value to fill the following layer’s entire history,
+including its mirror. After 22 fills the last 15 silent frames prepare the
+output filter. This shortcut only applies to this A2-Lite layout. It does
+not skip samples of live input or change the weights. A faster warmup
+does not measure the time spent on flash access, validation or the rotary
+control itself.
 
 The audio callback keeps processing live input through the old chain until
 the new one is ready. It then renders the new chain once and acknowledges
