@@ -125,7 +125,10 @@ export function RigDialog({ slot, current, onClose, onApply }: Props) {
   );
 
   return (
-    <dialog ref={dialog} className="fit" aria-labelledby="fit-title" onCancel={onClose}>
+    <dialog ref={dialog} className="fit" aria-labelledby="fit-title" onCancel={event => {
+      // Cancel from either file picker bubbles to the dialog.
+      if (event.target === event.currentTarget) onClose();
+    }}>
       <div className="fit-head">
         <h2 id="fit-title">Rig to Pedal</h2>
         <span className="badge">Preset {slot}</span>
