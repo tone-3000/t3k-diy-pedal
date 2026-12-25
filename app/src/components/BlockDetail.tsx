@@ -21,6 +21,12 @@ interface Props {
 
 export function BlockDetail({ kind, block, checking, onModel }: Props) {
   const { tone, models, model } = block;
+  if (block.local) return (
+    <div className="detail">
+      <h2 className="tone-title">{model.name}</h2>
+      <p className="muted">{isNamKind(kind) ? 'A2-Lite' : 'Mono cab IR'} · Local file. Keep the original for future imports.</p>
+    </div>
+  );
   // By id: restored sessions hold separate copies of the same model.
   const index = models.findIndex((m) => m.id === model.id);
 

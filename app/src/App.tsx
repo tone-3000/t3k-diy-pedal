@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { X } from 'lucide-react';
+import { FileInput, X } from 'lucide-react';
 import { PUBLISHABLE_KEY, REDIRECT_URI } from './config';
 import { startOAuthRedirect, consumeOAuthCallback, hasOAuthCallback } from './tone3000-client';
 import type { OAuthOptions } from './tone3000-client';
@@ -22,6 +22,7 @@ import { Pedal } from './components/Pedal';
 import { FlashDialog } from './components/FlashDialog';
 import { FirmwareDialog } from './components/FirmwareDialog';
 import { Spinner } from './components/Spinner';
+import { RigDialog } from './components/RigDialog';
 
 // This load may be TONE3000 redirecting back from login or the tone browser.
 // Consume it once at module load (StrictMode runs effects twice).
@@ -58,6 +59,7 @@ export default function App() {
   const [browsing, setBrowsing] = useState(returning);
   const [syncing, setSyncing] = useState(false);
   const [flashOpen, setFlashOpen] = useState(false);
+  const [rigOpen, setRigOpen] = useState(false);
   // The prebuilt firmware this build ships (public/firmware/), if any.
   const [firmware, setFirmware] = useState<FirmwareManifest | null>(null);
   const [firmwareOpen, setFirmwareOpen] = useState(false);
@@ -101,6 +103,8 @@ export default function App() {
 
   // Read the bank directory off the plugged-in pedal and rebuild the presets from it.
   const syncFromPedal = async () => {
+    if (presets.some(p => p.nam?.local || p.nam2?.local || p.ir?.local) &&
+        !window.confirm('Sync replaces all four presets. Local files cannot be recovered from the pedal. Continue?')) return;
     setError(null);
     setNotice(null);
     setSyncing(true);
@@ -246,6 +250,9 @@ export default function App() {
             <div className="section-title">
               <span className="label">Preset {selected + 1}</span>
               {(loading || browsing) && <Spinner />}
+              <button className="btn" disabled={loading || browsing || checking || syncing} onClick={() => setRigOpen(true)}>
+                <FileInput size={16} />Rig to Pedal
+              </button>
             </div>
             <Chain
               preset={preset}
@@ -255,7 +262,7 @@ export default function App() {
               onSwap={select}
               onRemove={remove}
             />
-            {hasBlocks(preset) && (
+            {hasBlocks(preset) && !rigOpen && (
               <PresetPreview
                 key={previewKey(preset, selected)}
                 index={selected}
@@ -283,6 +290,14 @@ export default function App() {
         </main>
       )}
 
+      {rigOpen && <RigDialog slot={selected + 1} current={preset} onClose={() => setRigOpen(false)}
+        onApply={next => {
+          updatePreset(selected, () => next);
+          setBlock('nam');
+          setRigOpen(false);
+          setError(null);
+          setNotice('Preset ' + (selected + 1) + ' updated locally. Flash to pedal writes all four presets.');
+        }} />}
       {flashOpen && <FlashDialog presets={presets} onClose={() => setFlashOpen(false)} />}
       {firmwareOpen && firmware && <FirmwareDialog manifest={firmware} onClose={() => setFirmwareOpen(false)} />}
     </>

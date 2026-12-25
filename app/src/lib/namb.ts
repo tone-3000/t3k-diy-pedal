@@ -419,14 +419,28 @@ export function resolveSlimmableContainer(model: Json, slimFactor = 0.0): Json {
   if (!Array.isArray(submodels) || submodels.length === 0) {
     throw new Error("SlimmableContainer: 'submodels' must be a non-empty array");
   }
-  let activeIndex = submodels.length - 1;
-  for (let i = 0; i < submodels.length; i++) {
-    if (slimFactor < submodels[i].max_value) {
-      activeIndex = i;
-      break;
+  // Validate the entire tier map before choosing one. Otherwise the bank
+  // converter can accept Lite while a different tier contradicts the header.
+  let rate = model.sample_rate;
+  if (rate !== undefined && (!Number.isFinite(rate) || rate <= 0))
+    throw new Error('Invalid container sample rate.');
+  let previous = -Infinity;
+  for (const tier of submodels) {
+    const limit = tier?.max_value;
+    if (!Number.isFinite(limit) || limit <= previous)
+      throw new Error('SlimmableContainer max_value thresholds must be strictly increasing.');
+    previous = limit;
+    if (!tier.model || typeof tier.model !== 'object') throw new Error('Missing container submodel.');
+    const hz = tier.model.sample_rate;
+    if (hz !== undefined) {
+      if (!Number.isFinite(hz) || hz <= 0 || (rate !== undefined && rate !== hz))
+        throw new Error('Inconsistent container sample rate.');
+      rate = hz;
     }
   }
-  const selected = { ...submodels[activeIndex].model };
+  if (previous < 1) throw new Error('The last container max_value must be at least 1.');
+  const active = submodels.find(tier => slimFactor < tier.max_value) ?? submodels[submodels.length - 1];
+  const selected = { ...active.model };
   for (const key of ['version', 'sample_rate']) {
     if (model[key] !== undefined && selected[key] === undefined) selected[key] = model[key];
   }

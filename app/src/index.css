@@ -253,6 +253,19 @@ h1, h2, h3, p { margin: 0; }
 .tile-add-1::before { right: 0; }
 .tile-add-2::before { left: 0; }
 .tile-add svg { position: relative; }
+/* Keep the import button and both slots within reach on narrow screens. */
+@media (max-width: 530px) {
+  .main { padding-inline: 12px; grid-template-columns: minmax(0, 1fr); }
+  .card { min-width: 0; padding: 14px; }
+  .tile { width: calc(50% - 12px); height: auto; aspect-ratio: 1; }
+  .tile-add::before { width: calc(50% - 23px); }
+  .detail { overflow-wrap: anywhere; }
+  .tone { grid-template-columns: 72px minmax(0, 1fr); gap: 12px; }
+  .tone-image { width: 72px; height: 72px; }
+  .tone-row, .preview { flex-wrap: wrap; }
+  .preview-input { flex-basis: 100%; }
+  .preview-input select { flex: 1; min-width: 0; }
+}
 .pedal-sync, .pedal-firmware { margin-top: 8px; }
 
 /* Block detail */
