@@ -76,11 +76,6 @@ MAX_IR_TAPS  = 4096        # must match kMaxIrLen in t3k_pedal.cpp
 
 # ── WAV reader ────────────────────────────────────────────────────────────
 
-def _s24_le(data, offset):
-    v = data[offset] | (data[offset + 1] << 8) | (data[offset + 2] << 16)
-    return v - 0x1000000 if v >= 0x800000 else v
-
-
 def read_wav_mono_f32(path):
     """Return (samples: list[float], sample_rate: int) from a WAV file.
 
@@ -88,7 +83,8 @@ def read_wav_mono_f32(path):
     reduced to mono by taking channel 0 only.  Samples are normalised to [-1, 1].
     """
     try:
-        raw = open(path, 'rb').read()
+        with open(path, 'rb') as wav:
+            raw = wav.read()
     except OSError as e:
         sys.exit(f'error: {e}')
 
@@ -130,8 +126,11 @@ def read_wav_mono_f32(path):
                        for s in struct.unpack_from(f'<{n * num_ch}h', data_chunk)]
     elif audio_fmt == 1 and bps == 24:
         n = len(data_chunk) // frame_bytes
-        interleaved = [_s24_le(data_chunk, i * 3) / 8388608.0
-                       for i in range(n * num_ch)]
+        # Read only channel zero. The signed high byte extends the 24-bit sign.
+        fmt = f'<Hb{frame_bytes - 3}x'
+        frames = memoryview(data_chunk)[:n * frame_bytes]
+        return [(lo | (hi << 16)) / 8388608.0
+                for lo, hi in struct.iter_unpack(fmt, frames)], sample_rate
     elif audio_fmt == 1 and bps == 32:
         n = len(data_chunk) // frame_bytes
         interleaved = [s / 2147483648.0
@@ -315,7 +314,8 @@ def read_model(path, slim_factor=0.0):
         return nam_to_namb(path, slim_factor)
     # .namb — read and validate magic
     try:
-        data = open(path, 'rb').read()
+        with open(path, 'rb') as model:
+            data = model.read()
     except OSError as e:
         sys.exit(f'error: {e}')
     if len(data) < 4:
@@ -343,7 +343,7 @@ def build_bank(presets):
     # Lay out the blobs in order (namb, namb2, ir per preset), 4-byte aligned.
     # offsets[i] = (namb_offset, namb2_offset, ir_offset), 0 where absent.
     offsets = []
-    blobs = b''
+    blobs = []
     for _name, namb, namb2, ir, _id1, _id2 in presets:
         row = []
         for blob in (namb, namb2, ir):
@@ -352,7 +352,9 @@ def build_bank(presets):
                 continue
             row.append(cur)
             pad = (4 - len(blob) % 4) % 4
-            blobs += blob + b'\x00' * pad
+            blobs.append(blob)
+            if pad:
+                blobs.append(b'\x00' * pad)
             cur += len(blob) + pad
         offsets.append(row)
 
@@ -361,17 +363,19 @@ def build_bank(presets):
 
     # Entries: name(32) nam_offset nam_size nam2_offset nam2_size ir_offset
     # ir_num_samples nam_model_id block2_model_id.
-    entries = b''
+    entry = struct.Struct('<32s8I')
+    assert entry.size == ENTRY_SIZE
+    entries = []
     for (name, namb, namb2, ir, id1, id2), (off1, off2, off_ir) in zip(presets, offsets):
-        name_b = name.encode('ascii', errors='replace')[:31].ljust(32, b'\x00')
-        entries += name_b + struct.pack('<IIIIIIII',
-                                       off1,   len(namb),
-                                       off2,   len(namb2) if namb2 else 0,
-                                       off_ir, len(ir) // 4 if ir else 0,
-                                       id1 & 0xFFFFFFFF, id2 & 0xFFFFFFFF)
-    assert len(entries) == n * ENTRY_SIZE
+        name_b = name.encode('ascii', errors='replace')[:31]
+        entries.append(entry.pack(name_b,
+                                  off1,   len(namb),
+                                  off2,   len(namb2) if namb2 else 0,
+                                  off_ir, len(ir) // 4 if ir else 0,
+                                  id1 & 0xFFFFFFFF, id2 & 0xFFFFFFFF))
+    assert len(entries) == n
 
-    return hdr + entries + blobs
+    return b''.join([hdr, *entries, *blobs])
 
 
 # ── Bank inspector ────────────────────────────────────────────────────────

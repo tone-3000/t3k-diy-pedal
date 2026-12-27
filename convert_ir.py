@@ -42,7 +42,8 @@ def read_wav_mono_f32(path):
     Multi-channel files use channel 0 only.
     """
     try:
-        raw = open(path, 'rb').read()
+        with open(path, 'rb') as wav:
+            raw = wav.read()
     except OSError as e:
         sys.exit(f'error: {e}')
 
@@ -74,17 +75,17 @@ def read_wav_mono_f32(path):
 
     frame_bytes = (bps // 8) * num_ch
 
-    def s24(d, off):
-        v = d[off] | (d[off+1] << 8) | (d[off+2] << 16)
-        return v - 0x1000000 if v >= 0x800000 else v
-
     n = len(data_chunk) // frame_bytes
     if   audio_fmt == 3 and bps == 32:
         raw_s = list(struct.unpack_from(f'<{n * num_ch}f', data_chunk))
     elif audio_fmt == 1 and bps == 16:
         raw_s = [s / 32768.0     for s in struct.unpack_from(f'<{n * num_ch}h', data_chunk)]
     elif audio_fmt == 1 and bps == 24:
-        raw_s = [s24(data_chunk, i * 3) / 8388608.0 for i in range(n * num_ch)]
+        # Read only channel zero. The signed high byte extends the 24-bit sign.
+        fmt = f'<Hb{frame_bytes - 3}x'
+        frames = memoryview(data_chunk)[:n * frame_bytes]
+        return [(lo | (hi << 16)) / 8388608.0
+                for lo, hi in struct.iter_unpack(fmt, frames)], sample_rate
     elif audio_fmt == 1 and bps == 32:
         raw_s = [s / 2147483648.0 for s in struct.unpack_from(f'<{n * num_ch}i', data_chunk)]
     else:
