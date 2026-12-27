@@ -456,27 +456,50 @@ static constexpr float kIrBandHiHz   = 5000.0f;
 static constexpr int   kIrBandPoints = 64;
 static constexpr float kIrGainMaxDb  = 24.0f; // sanity clamp either way
 
-static float IrGain(const float* taps, uint32_t n, float sample_rate)
+// One DFT point of the kernel by Goertzel's recurrence: one multiply per tap.
+// Taps go in two at a time, so the two state values trade places without a
+// copy. std::fma keeps the subtraction first: when -ffast-math may regroup it,
+// GCC copies the tap for every point and spills registers in the inner loop.
+struct IrBandPoint
 {
-    double acc = 0.0;
-    for(int k = 0; k < kIrBandPoints; k++)
+    double coef, a, b = 0.0;
+
+    IrBandPoint(int k, float sample_rate, double first) : a(first)
     {
         const double f = kIrBandLoHz
                          * pow((double)(kIrBandHiHz / kIrBandLoHz),
                                (double)k / (kIrBandPoints - 1));
-        const double w  = 2.0 * M_PI * f / sample_rate;
-        const double cw = cos(w), sw = sin(w);
-        // Recurrence for cos(w·i), sin(w·i): no per-tap transcendental.
-        double c = 1.0, s = 0.0, re = 0.0, im = 0.0;
-        for(uint32_t i = 0; i < n; i++)
+        coef = 2.0 * cos(2.0 * M_PI * f / sample_rate);
+    }
+    void Add(double x0, double x1)
+    {
+        b = std::fma(coef, a, x0 - b);
+        a = std::fma(coef, b, x1 - a);
+    }
+    double Power() const { return a * a + b * b - coef * a * b; }
+};
+
+static float IrGain(const float* taps, uint32_t n, float sample_rate)
+{
+    // Four points per pass over the taps: as many as the M7's sixteen double
+    // registers hold.
+    static_assert(kIrBandPoints % 4 == 0, "points are measured four at a time");
+    const uint32_t odd   = n & 1; // an odd first tap is the starting state
+    const double   first = odd ? taps[0] : 0.0f;
+    double         acc   = 0.0;
+    for(int k = 0; k < kIrBandPoints; k += 4)
+    {
+        IrBandPoint p0(k, sample_rate, first), p1(k + 1, sample_rate, first);
+        IrBandPoint p2(k + 2, sample_rate, first), p3(k + 3, sample_rate, first);
+        for(uint32_t i = odd; i < n; i += 2)
         {
-            re += taps[i] * c;
-            im += taps[i] * s;
-            const double c2 = c * cw - s * sw;
-            s               = s * cw + c * sw;
-            c               = c2;
+            const double x0 = taps[i], x1 = taps[i + 1];
+            p0.Add(x0, x1);
+            p1.Add(x0, x1);
+            p2.Add(x0, x1);
+            p3.Add(x0, x1);
         }
-        acc += re * re + im * im;
+        acc += p0.Power() + p1.Power() + p2.Power() + p3.Power();
     }
     const double mean_h2 = acc / kIrBandPoints;
     float        db      = 0.0f;
