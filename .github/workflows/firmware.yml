@@ -31,13 +31,13 @@ jobs:
           arm-none-eabi-gcc --version | head -1
 
       - name: Build (release)
-        run: make
+        run: make -j"$(nproc)"
 
       - name: Build (LOGGING=1)
         run: |
           mv build/t3k_pedal.bin t3k_pedal.bin
           make clean
-          make LOGGING=1
+          make -j"$(nproc)" LOGGING=1
 
       - uses: actions/upload-artifact@v4
         with:
