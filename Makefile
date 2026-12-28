@@ -113,28 +113,36 @@ clean-all: clean
 
 .PHONY: libdaisy clean-all
 
-# Override program-dfu to support automatic DFU trigger via the pedal's USB
-# CDC serial port.  The firmware responds to a 'D' byte by resetting into DFU
-# mode.  Requires pyserial (pip install pyserial).
+# auto-dfu, flash without pressing the BOOT and RESET buttons. Sends a 'D' byte to the running firmware over its
+# USB CDC serial port, which resets it into the Daisy bootloader (DFU), then waits for the bootloader to appear
+# and flashes like program-dfu.
 #
 # Usage:
-#   make program-dfu PORT=/dev/cu.usbmodemXXXX   # trigger DFU automatically
-#   make program-dfu                               # Daisy already in DFU mode
+#   make auto-dfu                             # the only USB serial port, if there is exactly one
+#   make auto-dfu PORT=/dev/cu.usbmodemXXXX   # a specific port, on macOS
+#   make auto-dfu PORT=/dev/ttyACM0           # a specific port, on Linux
+#
+# USB serial ports are /dev/cu.usbmodem* on macOS and /dev/ttyACM* on Linux. With no port, or more than one,
+# auto-dfu waits for the bootloader, so pressing the buttons still works.
 #
 # On macOS use /dev/cu.usbmodem* (callout), NOT /dev/tty.usbmodem*.
 # The tty. device blocks on open waiting for carrier detect; cu. does not.
-program-dfu:
-	@echo "program-dfu: PORT=[$(PORT)]"
+# On Linux, writing to /dev/ttyACM* needs membership in the dialout (or uucp) group.
+USB_SERIAL_PORTS := $(wildcard /dev/cu.usbmodem* /dev/ttyACM*)
+ifeq ($(words $(USB_SERIAL_PORTS)),1)
+PORT ?= $(USB_SERIAL_PORTS)
+endif
+
+auto-dfu:
 ifdef PORT
 	@echo "Sending DFU trigger to $(PORT)..."
-	python3 -c "\
-import serial, time; \
-s = serial.Serial('$(PORT)', baudrate=115200, timeout=1); \
-s.dtr = True; \
-time.sleep(0.2); s.write(b'D'); s.flush(); time.sleep(0.5); s.close(); \
-print('DFU trigger sent to $(PORT), waiting for re-enumeration...')"
-	sleep 4
+	printf D > $(PORT)
+else ifneq ($(USB_SERIAL_PORTS),)
+	@echo "(more than one USB serial port, set PORT to one of: $(USB_SERIAL_PORTS))"
+	@echo "(waiting for the device to enter DFU mode)"
 else
-	@echo "(no PORT set — device should already be in DFU mode)"
+	@echo "(no USB serial port, waiting for the device to enter DFU mode)"
 endif
-	dfu-util -a 0 -s $(FLASH_ADDRESS):leave -D $(BUILD_DIR)/$(TARGET_BIN) -d ,0483:$(USBPID)
+	dfu-util -w -a 0 -s $(FLASH_ADDRESS):leave -D $(BUILD_DIR)/$(TARGET_BIN) -d ,0483:$(USBPID)
+
+.PHONY: auto-dfu

@@ -186,9 +186,11 @@ over USB, and updates a pedal that is already running. See [`app/README.md`](app
 2. Tap **RESET**. While the bootloader LED is breathing (tap **BOOT** once to make it wait indefinitely), run
    `make program-dfu`.
 
-Once the firmware is running, you don't need the buttons: `make program-dfu PORT=/dev/cu.usbmodemXXXX` sends a reset
-command over USB serial and the pedal reboots into the bootloader by itself. The companion app and `pack_models.py
---port` use the same trigger.
+Once the firmware is running, you don't need the buttons: `make auto-dfu` sends a reset command over USB serial,
+the pedal reboots into the bootloader by itself, and `auto-dfu` flashes as soon as it appears. It finds the pedal
+if it is the only USB serial port, `/dev/cu.usbmodem*` on macOS or `/dev/ttyACM*` on Linux; otherwise pass the
+port, `make auto-dfu PORT=/dev/cu.usbmodemXXXX`. On Linux, writing to the port needs membership in the `dialout`
+(or `uucp`) group. The companion app and `pack_models.py --port` use the same trigger.
 
 ## Loading presets
 
@@ -245,7 +247,7 @@ The running firmware listens on its USB CDC port (115200 baud) for single-byte c
 
 | Byte | Action |
 | --- | --- |
-| `D` | Blink twice and reset into the Daisy bootloader (DFU). Used by the app, `make program-dfu PORT=` and `pack_models.py --port`. |
+| `D` | Blink twice and reset into the Daisy bootloader (DFU). Used by the app, `make auto-dfu` and `pack_models.py --port`. |
 | `B` | Print the bank directory between `T3K-BANK-BEGIN` / `T3K-BANK-END` lines: `version=2 presets=4 current=N`, then one `preset=N nam=0|1 nam_id=ID block2=nam|ir|none block2_id=ID name=...` line per preset. Used by the app's **Sync from pedal** and `pack_models.py --dump`. |
 
 Both work in LOGGING and non-LOGGING builds.
@@ -260,7 +262,7 @@ Both work in LOGGING and non-LOGGING builds.
 | `namb: wrong model shape for this engine` | The capture is not A2-Lite | Use the A2-Lite submodel (`--slim 0.0`); the app only offers compatible models |
 | `no preset bank at 0x90600000` / `preset is empty` | No presets loaded yet, or the rotary points at an empty slot | Load presets with the app or `pack_models.py`; check the rotary wiring |
 | `libDaisy not found at libDaisy` / `fatal error: nam_a2lite.h: No such file` | Submodules not checked out | `git submodule update --init --recursive` |
-| `make program-dfu` fails with "No DFU capable USB device" | Pedal not in bootloader mode | Tap RESET then BOOT while the LED breathes, or use `PORT=` |
+| `make program-dfu` fails with "No DFU capable USB device" | Pedal not in bootloader mode | Tap RESET then BOOT while the LED breathes, or use `make auto-dfu` |
 | PWR LED flashes constantly | Input clipping | Lower INPUT, or back off the internal trimmer RV7 for hot pickups |
 
 ## About
