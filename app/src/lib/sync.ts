@@ -21,17 +21,33 @@ export interface SyncResult {
   warnings: string[];
 }
 
-async function resolveBlock(client: SyncClient, modelId: number, want: 'nam' | 'ir'): Promise<Block> {
-  const model = await client.getModel(modelId);
-  const [tone, list] = await Promise.all([client.getTone(model.tone_id), client.listModels(model.tone_id)]);
-  const models = list.data.filter(want === 'nam' ? isNamFile : isIrFile);
-  // The pedal's model is the active one; make sure it's in the list even if the
-  // architecture filter dropped it.
-  if (!models.some((m) => m.id === model.id)) models.unshift(model);
-  return { tone, models, model };
+// Only reuse completed lookups. Each block owns its copy of the response.
+function reuseLookup<T>(load: (id: number) => Promise<T>) {
+  const results = new Map<number, T>();
+  return async (id: number) => {
+    const cached = results.get(id);
+    if (cached !== undefined) return structuredClone(cached);
+    const value = await load(id);
+    results.set(id, value);
+    return value;
+  };
 }
 
 export async function resolvePedalBank(bank: PedalBank, client: SyncClient): Promise<SyncResult> {
+  const getModel = reuseLookup((id) => client.getModel(id));
+  // If either request fails, a late sibling must not affect the next attempt.
+  const getToneAndModels = reuseLookup((id) => Promise.all([client.getTone(id), client.listModels(id)]));
+
+  async function resolveBlock(modelId: number, want: 'nam' | 'ir'): Promise<Block> {
+    const model = await getModel(modelId);
+    const [tone, list] = await getToneAndModels(model.tone_id);
+    const models = list.data.filter(want === 'nam' ? isNamFile : isIrFile);
+    // The pedal's model is the active one; make sure it's in the list even if the
+    // architecture filter dropped it.
+    if (!models.some((m) => m.id === model.id)) models.unshift(model);
+    return { tone, models, model };
+  }
+
   const presets = emptyPresets();
   const warnings: string[] = [];
 
@@ -44,7 +60,7 @@ export async function resolvePedalBank(bank: PedalBank, client: SyncClient): Pro
     if (!entry.namModelId) warn('block 1', 'is not linked to a TONE3000 model.');
     else {
       try {
-        nam = { ...(await resolveBlock(client, entry.namModelId, 'nam')), namJson: null };
+        nam = { ...(await resolveBlock(entry.namModelId, 'nam')), namJson: null };
       } catch (err) {
         warn('block 1', `could not be loaded from TONE3000 (${(err as Error).message}).`);
       }
@@ -56,7 +72,7 @@ export async function resolvePedalBank(bank: PedalBank, client: SyncClient): Pro
       if (!entry.block2ModelId) warn('block 2', 'is not linked to a TONE3000 model.');
       else {
         try {
-          const block = await resolveBlock(client, entry.block2ModelId, entry.block2);
+          const block = await resolveBlock(entry.block2ModelId, entry.block2);
           if (entry.block2 === 'nam') nam2 = { ...block, namJson: null };
           else ir = block;
         } catch (err) {
