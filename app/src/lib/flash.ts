@@ -63,6 +63,16 @@ export async function buildBankImage(
 ): Promise<Uint8Array> {
   if (!presets.some(isReady)) throw new Error('No presets assigned');
 
+  const irByUrl = new Map<string, Float32Array>();
+  const loadRemoteIr = async (url: string) => {
+    const cached = irByUrl.get(url);
+    if (cached) return cached;
+    const samples = await decodeWavChannel0At48k(await fetchFile(url));
+    const ir = processIr(samples, 48000);
+    irByUrl.set(url, ir);
+    return ir;
+  };
+
   const entries: BankPreset[] = [];
   for (const p of presets) {
     if (!isReady(p)) {
@@ -71,7 +81,7 @@ export async function buildBankImage(
     }
     const namb = convertNamToNamb(p.nam!.namJson).data;
     const namb2 = p.nam2 ? convertNamToNamb(p.nam2.namJson).data : null;
-    const ir = p.ir ? processIr(await decodeWavChannel0At48k(await fetchFile(p.ir.model.model_url)), 48000) : null;
+    const ir = p.ir ? await loadRemoteIr(p.ir.model.model_url) : null;
     entries.push({
       name: p.nam!.model.name,
       namb,
