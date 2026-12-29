@@ -8,6 +8,7 @@ import type { Stage } from 'neural-amp-modeler-wasm';
 import { inputs } from 'neural-amp-modeler-wasm/library';
 import type { Preset } from '../lib/flash';
 import { t3kClient } from '../client';
+import { cabBuffer, pedalLevels } from '../lib/audition';
 import { Spinner } from './Spinner';
 
 // The pedal converts the smallest submodel (`convertNamToNamb` slim factor 0),
@@ -16,7 +17,7 @@ const PEDAL_SLIM_SIZE = 0;
 
 /** Remount key: the chain's models, and whether their .nam files are in. */
 export const previewKey = (preset: Preset, index: number) =>
-  [index, preset.nam?.model.id ?? 0, preset.nam2?.model.id ?? 0, preset.ir?.model.id ?? 0, pending(preset) ? 'p' : 'r'].join(':');
+  [index, preset.nam?.model.id, preset.nam2?.model.id, preset.ir?.model.id, pending(preset) ? 'p' : 'r'].join(':');
 
 export const hasBlocks = (p: Preset) => !!(p.nam || p.nam2 || p.ir);
 /** A NAM block is still downloading or failed validation. */
@@ -24,7 +25,7 @@ const pending = (p: Preset) => [p.nam, p.nam2].some((b) => b && b.namJson == nul
 
 // One AudioContext for the app, created on the first play (a user gesture).
 let sharedContext: AudioContext | null = null;
-const audioContext = () => (sharedContext ??= new AudioContext());
+const audioContext = () => (sharedContext ??= new AudioContext({ sampleRate: 48000 }));
 
 /** A preset's chain, wired from a looping DI input to the speakers. */
 interface Rig {
@@ -45,13 +46,19 @@ async function buildRig(preset: Preset): Promise<Rig> {
       const node = await engine.createNode();
       disposers.push(() => node.dispose());
       await node.loadModel(JSON.stringify(block.namJson), { slimSize: PEDAL_SLIM_SIZE });
+      if (preset.nam?.local || preset.nam2?.local) {
+        await pedalLevels(node, block.namJson, block === preset.nam && !!preset.nam2);
+      }
       stages.push(node);
     }
     if (preset.ir) {
-      const res = await t3kClient.fetchFile(preset.ir.model.model_url);
-      if (!res.ok) throw new Error(`IR download failed: ${res.status}`);
       const cab = new IrNode(context);
-      cab.load(await context.decodeAudioData(await res.arrayBuffer()));
+      if (preset.ir.samples) cab.load(cabBuffer(context, preset.ir.samples));
+      else {
+        const res = await t3kClient.fetchFile(preset.ir.model.model_url);
+        if (!res.ok) throw new Error(`IR download failed: ${res.status}`);
+        cab.load(await context.decodeAudioData(await res.arrayBuffer()));
+      }
       stages.push(cab);
     }
   } catch (e) {

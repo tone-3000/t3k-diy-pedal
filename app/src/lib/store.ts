@@ -1,6 +1,6 @@
 // Preset state in localStorage, so the next visit from the same browser starts
-// where the last one left off. The parsed .nam JSON is not stored (large, and
-// re-downloaded on restore); everything else is.
+// where the last one left off. Catalog models are downloaded again. For local
+// imports retain the compact Lite tier and processed IR, never the source rig.
 
 import type { NamBlock, Preset } from './flash';
 import { NUM_PRESETS, emptyPresets } from './flash';
@@ -14,7 +14,7 @@ interface Stored {
   previewInput: string | null;
 }
 
-const stripNam = (b: NamBlock | null): NamBlock | null => (b ? { ...b, namJson: null } : null);
+const stripNam = (b: NamBlock | null): NamBlock | null => (b && !b.local ? { ...b, namJson: null } : b);
 
 export function savePresets(presets: Preset[], selected: number, previewInput: string | null): void {
   try {
